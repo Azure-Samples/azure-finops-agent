@@ -313,6 +313,29 @@ public sealed class SessionQualityGuidanceTests
     public void PromptNoLongerPricesAMoveOnTheResourcesWholeCost() =>
         Assert.DoesNotContain("that actual cost is the resource's whole cost", Prompt);
 
+    // The deployment gate failed a tag audit whose answer the judge accepted: the agent read Resource Graph rows, then
+    // sent a second request in a round of its own (15 December 2026). Nothing told the model where a Resource Graph
+    // response keeps its rows, so a query could not go out with the request.
+    [Fact]
+    public void AResourceGraphRequestComputesItsFiguresInTheCallThatFetchesTheRows()
+    {
+        const string example = "data.Sum(r => r.total ?? 0)";
+        Assert.Contains(example, Prompt);
+        Assert.Contains(example, AzureQueryTools.ToolDescription);
+        Assert.Contains("rows already returned are never requested again to compute over them", Prompt);
+        Assert.Contains("from one round of parallel queries, each computing its own percentages", Prompt);
+        Assert.DoesNotContain("read a tag-key inventory only when", Prompt);
+
+        // The documented shape is the service's default (resultFormat objectArray), so the example runs as written.
+        const string response = """
+            HTTP 200 OK
+            {"totalRecords":2,"count":2,"data":[{"resourceGroup":"rg-a","total":3,"owner":1},{"resourceGroup":"rg-b","total":1,"owner":0}],"facets":[],"resultTruncated":"false"}
+            """;
+        Assert.EndsWith("Query result:\n4", AzureQueryTools.Crop(response, example, null, CancellationToken.None));
+        Assert.EndsWith("Query result:\n25", AzureQueryTools.Crop(response,
+            "Math.Round(100.0 * data.Sum(r => r.owner ?? 0) / data.Sum(r => r.total ?? 0), 1)", null, CancellationToken.None));
+    }
+
     [Fact]
     public void WebSearchIsOnByDefaultAndScopedToPublicNews()
     {
