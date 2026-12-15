@@ -19,4 +19,5 @@ None of these icons is covered by this repository's MIT license, and each owner 
   more prominent than the app's own name, and in a lineup with the full product name beside the icon.
 
 The start page shows each icon with its full product name, under the title as a lineup (its list named "Integrated with"
-for screen readers), set well below the app's own name.
+for screen readers), set well below the app's own name. The sidebar's GitHub connection row (Connect GitHub, or the
+connected account) shows the GitHub mark the same way, beside the name GitHub.

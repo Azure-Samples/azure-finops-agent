@@ -15,7 +15,8 @@ func buildSiteConfig(
   entraClientSecret string,
   entraTenantId string,
   publicSiteHost string,
-  githubFeedback object
+  githubFeedback object,
+  githubConnection object
 ) object => {
   linuxFxVersion: 'DOCKER|${acrLoginServer}/${containerImageName}'
   acrUseManagedIdentityCreds: true
@@ -73,5 +74,11 @@ func buildSiteConfig(
   empty(githubFeedback.?appId ?? '') || empty(githubFeedback.?privateKey ?? '') ? [] : [
     { name: 'GitHubFeedback__AppId', value: githubFeedback.appId }
     { name: 'GitHubFeedback__PrivateKey', value: githubFeedback.privateKey }
+  ],
+  // GitHub connection: a GitHub App whose users sign in with their own GitHub
+  // account to read GitHub's billing API. Without both values it stays off.
+  empty(githubConnection.?clientId ?? '') || empty(githubConnection.?clientSecret ?? '') ? [] : [
+    { name: 'GitHub__ClientId', value: githubConnection.clientId }
+    { name: 'GitHub__ClientSecret', value: githubConnection.clientSecret }
   ])
 }

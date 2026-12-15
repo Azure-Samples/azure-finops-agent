@@ -80,7 +80,7 @@ The start page's third section becomes **Optimize Azure** and starts with *Where
 - **Savings:** Azure Advisor, reservations and savings plans, and idle or orphaned resources.
 - **Maturity:** a Crawl, Walk and Run FinOps score, with the evidence behind each rating, and a FinOps Foundation assessment report of your subscriptions that marks each capability it could not check as not assessed instead of scoring it.
 - **Microsoft 365 Copilot spend (preview):** from Microsoft Graph's new Copilot cost management API, Copilot Credits per user, service and security group, each user's balance under the spending policy that governs it, a user's sessions, the tenant's credit balance, the spending policies and users' credit requests, shown as the Microsoft 365 admin center's Policies, Users & groups and Services & agents views with its names and columns. Their money comes from your Azure costs, where pay-as-you-go Copilot use is billed as Microsoft Copilot Studio, priced at the published rate per credit until it is billed. Changing a limit or deciding credit requests needs a second consent, and you approve each change.
-- **GitHub:** GitHub Copilot plans, prices and budgets from GitHub's documentation, and GitHub charges that an Azure subscription pays for in your Azure costs.
+- **GitHub:** GitHub Copilot plans, prices and budgets from GitHub's documentation, and GitHub charges that an Azure subscription pays for in your Azure costs. With [Connect GitHub](#connect-github), GitHub's own billing API as well: usage and billed amounts per product, GitHub Copilot's AI credits per model, organization, user and cost center, and budgets, read with your own GitHub account.
 - **More data, with your consent:** Microsoft 365 licenses and Copilot usage (Microsoft Graph), Microsoft 365 Copilot cost management, Log Analytics and Application Insights queries, and cost exports in Azure Storage. Each needs its own consent.
 - **Scheduled jobs:** rerun a check on a schedule, such as a daily cost digest, a budget guard, an anomaly watch or a Copilot credit watch.
 - **Deliverables:** charts, Excel and CSV reports, HTML presentations, and Azure CLI, PowerShell, Bicep or ARM scripts for you to review.
@@ -113,6 +113,18 @@ To create issues directly in your deployment:
 
 A repository other than this sample needs a copy of `.github/ISSUE_TEMPLATE/feedback.yml` and a `feedback` label, so the fallback link can fill in the form and label the issue.
 
+## Connect GitHub
+
+GitHub's own figures come from [GitHub's billing API](https://docs.github.com/rest/billing/usage): usage and billed amounts for every paid product, GitHub Copilot's AI credits and premium requests per model, organization, user and cost center, and budgets. The agent reads them after **Connect GitHub** in the sidebar, a GitHub sign-in of its own that needs no Azure connection; a question that needs it shows the same button in the chat. Each user reads with their own GitHub account, so their GitHub role sets the limit: an enterprise's reports need an enterprise owner or billing manager, an organization's an organization owner. The agent only reads GitHub; it changes no budget, cost center or license.
+
+The sign-in is off until your deployment has a GitHub App:
+
+1. [Register a GitHub App](https://docs.github.com/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) with the callback URL `https://<your-host>/auth/github/callback`, no webhook, and these read-only permissions: organization **Administration**, account **Plan** and, for enterprise reports, enterprise **Enterprise billing**. Generate a client secret.
+2. Install it on each organization, and on the enterprise, whose billing the agent should read. A user's token reaches only where the app is installed and that user holds the role. An app owned by one organization can be installed only there, unless you make it public or register it under your enterprise.
+3. Run `azd env set GITHUB_CLIENT_ID <client-id>` and `azd env set GITHUB_CLIENT_SECRET <client-secret>`, then `azd provision`. Locally, set `GitHub:ClientId` and `GitHub:ClientSecret` with `dotnet user-secrets`.
+
+The user's token stays in server memory for the browser session that connected it (GitHub issues it for eight hours). It is never written to disk or sent to the browser, only GitHub's billing reads carry it, and it ends when the user disconnects it, signs out or signs in to Azure, so connect Azure first and GitHub second. Scheduled jobs therefore can't read GitHub's billing API; they still see the GitHub charges that an Azure subscription pays for.
+
 ## Graded before it ships
 
 Every deployment is blocked until **23 live AI scenarios all pass**: real model calls through the same chat handler and tools users reach, against real Azure APIs, each answer graded by a separate judge model and by hard checks (the right tools, no unrecovered tool failures, time and call budgets). A **report of the ten most important evals beyond it** runs weekly and on demand and shows each one red or green: the start-page questions customers ask most, the cost questions closest to a FinOps team's day, safety guarantees (it never deletes anything, treats instructions hidden in pasted text as data and never reveals tokens) and another language. The run graph is the picture (a plan, four stage boxes and a scoreboard, each green or red), and every result says what the eval checks, what happened, what the judge scored and why. Open the latest run's summary for the heatmap, or download its HTML dashboard from the run's artifacts. See [live evaluations](tests/LiveEvaluations/README.md).
@@ -131,6 +143,7 @@ flowchart LR
     Tools --> ARM[ARM and Cost Management]
     Tools --> Graph[Microsoft Graph]
     Tools --> Logs[Log Analytics]
+    Tools --> GitHub[GitHub billing API]
     Tools --> Public[Retail Prices and Microsoft Learn]
     Entra[Microsoft Entra ID] --> API
 ```
@@ -187,6 +200,7 @@ Optional settings:
 
 - `AzureOpenAI:TenantId` when the model is in a different tenant from the Azure CLI default
 - `Microsoft:ClientId`, `Microsoft:ClientSecret` and `Microsoft:TenantId` to enable Azure sign-in locally
+- `GitHub:ClientId` and `GitHub:ClientSecret` to enable [Connect GitHub](#connect-github) locally
 - `ApplicationInsights:ConnectionString` for telemetry
 
 ### Build and run
@@ -218,6 +232,7 @@ Open [http://localhost:5000](http://localhost:5000). Build the frontend before s
 - Changes through Azure Resource Manager need explicit approval in the app; chat text and scheduled prompts can't approve them.
 - Budget figures can lag billing, and quota or placement evidence doesn't guarantee capacity.
 - Keep production secrets in managed identities, App Service settings or GitHub Actions secrets, never in source control.
+- GitHub's billing API is read with each user's own GitHub token, limited to the read-only permissions of your GitHub App. The token stays in server memory for that browser session, and only GitHub's billing reads carry it.
 - The feedback form's GitHub App key stays on the server. Each issue uses an installation token limited to *Issues: write* on one repository, and submissions with secrets, IDs, email addresses or IP addresses are refused.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability and [session management](docs/session-management.md) for how sessions behave.

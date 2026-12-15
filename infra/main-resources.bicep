@@ -21,6 +21,8 @@ param entraClientSecret string
 param entraTenantId string
 @secure()
 param githubFeedback object = {}
+@secure()
+param githubConnection object = {}
 param customDomainName string
 param dmarcReportEmail string
 param enableDeleteLocks bool
@@ -88,6 +90,7 @@ module appservice 'modules/appservice.bicep' = {
     entraTenantId: entraTenantId
     publicSiteHost: customDomainName
     githubFeedback: githubFeedback
+    githubConnection: githubConnection
   }
 }
 
@@ -112,6 +115,7 @@ module preview 'modules/preview.bicep' = if (!empty(previewSlotName)) {
     entraTenantId: entraTenantId
     publicSiteHost: customDomainName
     githubFeedback: githubFeedback
+    githubConnection: githubConnection
     acrName: acr.outputs.name
     aoaiName: aoai.outputs.accountName
     aoaiResourceGroup: aoai.outputs.resourceGroup

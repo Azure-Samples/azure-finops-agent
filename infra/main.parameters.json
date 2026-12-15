@@ -59,6 +59,12 @@
     "githubFeedbackPrivateKey": {
       "value": "${GITHUB_FEEDBACK_PRIVATE_KEY=}"
     },
+    "githubClientId": {
+      "value": "${GITHUB_CLIENT_ID=}"
+    },
+    "githubClientSecret": {
+      "value": "${GITHUB_CLIENT_SECRET=}"
+    },
     "customDomainName": {
       "value": "${AZURE_CUSTOM_DOMAIN=}"
     },

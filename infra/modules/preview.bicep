@@ -26,6 +26,8 @@ param entraTenantId string
 param publicSiteHost string = ''
 @secure()
 param githubFeedback object = {}
+@secure()
+param githubConnection object = {}
 param acrName string
 param aoaiName string
 param aoaiResourceGroup string = resourceGroup().name
@@ -54,7 +56,7 @@ resource slot 'Microsoft.Web/sites/slots@2024-04-01' = {
     httpsOnly: true
     publicNetworkAccess: 'Enabled'
     siteConfig: buildSiteConfig(acrLoginServer, containerImageName, appInsightsConnectionString, aoaiEndpoint,
-      aoaiDeploymentName, aoaiReasoningEffort, aoaiWebSearch, entraAppId, entraClientSecret, entraTenantId, publicSiteHost, githubFeedback)
+      aoaiDeploymentName, aoaiReasoningEffort, aoaiWebSearch, entraAppId, entraClientSecret, entraTenantId, publicSiteHost, githubFeedback, githubConnection)
   }
 }
 
