@@ -122,7 +122,7 @@ Every deployment is blocked until **23 live AI scenarios all pass**: real model 
 ```mermaid
 flowchart LR
     User --> UI[Vue 3 SPA]
-    UI --> API[.NET 10 API]
+    UI --> API[.NET 11 API]
     API --> Agent[Microsoft Agent Framework]
     API --> Jobs[Job scheduler]
     Jobs --> Agent
@@ -169,7 +169,7 @@ azd down --purge
 
 ### Prerequisites
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+- [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)
 - [Node.js 22+](https://nodejs.org/)
 - Azure CLI signed in to the tenant that hosts your Microsoft Foundry account
 

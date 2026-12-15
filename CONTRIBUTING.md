@@ -91,13 +91,13 @@ required protected identity, fixtures and exact-revision gate.
 
 ### Prerequisites
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download)
+- [.NET 11 SDK](https://dotnet.microsoft.com/download)
 - [Node.js LTS](https://nodejs.org/)
 - Microsoft Entra ID app registration (for Azure tenant data access)
 
 ### Building & Running
 
-- **Backend**: .NET 10 minimal API in `src/backend/`
+- **Backend**: .NET 11 minimal API in `src/backend/`
 - **Frontend**: Vue 3 + Vite SPA in `src/frontend/`
 
 ```powershell
@@ -184,7 +184,7 @@ The backend suite executes the package-supplied Copilot runtime against a local 
 ```
 src/
 ├── Dockerfile              # Multi-stage image: builds frontend/ and backend/ (context = src/)
-├── backend/                # .NET 10 minimal API (Dashboard.csproj)
+├── backend/                # .NET 11 minimal API (Dashboard.csproj)
 │   ├── Program.cs          # App composition, middleware, endpoint mapping
 │   ├── AI/                 # Agent Framework runtime, chat SSE endpoint, tools
 │   ├── Auth/               # Entra ID OAuth, session identity, token store, persistent identity
@@ -205,7 +205,7 @@ tests/                      # Backend, Python, frontend unit and live-evaluation
 
 ### Code Conventions
 
-- **Backend**: Clean C# following Microsoft coding conventions, .NET 10 APIs, Vue 3 Composition API with `<script setup>`
+- **Backend**: Clean C# following Microsoft coding conventions, .NET 11 APIs, Vue 3 Composition API with `<script setup>`
 - **Tools**: Return compact API JSON, use `string` parameters, and keep tools simple. Approved non-delete `PUT`/`PATCH` changes are bounded by the signed-in user's RBAC; Azure `DELETE` and mutating action `POST` operations are blocked in code.
 - **Frontend**: Modern JavaScript, ECharts for visualization, SSE for streaming
 
