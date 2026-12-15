@@ -60,6 +60,20 @@ public sealed class QueryAzureRoutingTests
     [InlineData("https://exports01.blob.core.windows.net.example.com/c", "PublicWeb")]
     [InlineData("https://a.b.blob.core.windows.net/c", "PublicWeb")]
     [InlineData("https://learn.microsoft.com/api/search?search=spot", "PublicWeb")]
+    // On api.github.com only GitHub's billing reads carry the user's GitHub token; every other path stays credential-free.
+    [InlineData("https://api.github.com/organizations/contoso/settings/billing/ai_credit/usage?year=2026&month=12", "GitHub")]
+    [InlineData("https://api.github.com/enterprises/contoso-inc/settings/billing/usage/summary", "GitHub")]
+    [InlineData("https://api.github.com/users/octocat_contoso/settings/billing/premium_request/usage", "GitHub")]
+    [InlineData("https://api.github.com/enterprises/contoso-inc/settings/billing/budgets/2066deda-923f-43f9-88d2-62395a28c0cd", "GitHub")]
+    [InlineData("https://api.github.com/user/installations?per_page=100", "GitHub")]
+    [InlineData("https://api.github.com/repos/Azure/azure-rest-api-specs/contents/specification", "PublicWeb")]
+    [InlineData("https://api.github.com/user", "PublicWeb")]
+    [InlineData("https://api.github.com/orgs/contoso/settings/billing/actions", "PublicWeb")]
+    [InlineData("https://api.github.com/organizations/contoso/settings/billing", "PublicWeb")]
+    [InlineData("https://api.github.com/organizations/contoso/settings/billing/../../members", "PublicWeb")]
+    [InlineData("https://api.github.com/organizations/contoso%2Fx/settings/billing/usage", "PublicWeb")]
+    [InlineData("https://api.github.com.example.com/organizations/contoso/settings/billing/usage", "PublicWeb")]
+    [InlineData("https://github.com/organizations/contoso/settings/billing/usage", "PublicWeb")]
     public void CredentialsAreChosenFromTheExactHostOnly(string url, string expected) =>
         Assert.Equal(expected, Classify(ResolveTarget(url)!).ToString());
 

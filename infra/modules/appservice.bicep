@@ -25,10 +25,14 @@ param publicSiteHost string = ''
 @description('Feedback form settings: repository, appId and privateKey of a GitHub App. Empty keeps the prefilled GitHub link.')
 param githubFeedback object = {}
 
+@secure()
+@description('GitHub connection settings: clientId and clientSecret of a GitHub App whose users sign in to read GitHub\'s billing API. Empty leaves the connection off.')
+param githubConnection object = {}
+
 var planTier = startsWith(appServicePlanSku, 'B') ? 'Basic' : (startsWith(appServicePlanSku, 'S') ? 'Standard' : 'PremiumV3')
 
 var siteConfig = buildSiteConfig(acrLoginServer, containerImageName, appInsightsConnectionString, aoaiEndpoint,
-  aoaiDeploymentName, aoaiReasoningEffort, aoaiWebSearch, entraAppId, entraClientSecret, entraTenantId, publicSiteHost, githubFeedback)
+  aoaiDeploymentName, aoaiReasoningEffort, aoaiWebSearch, entraAppId, entraClientSecret, entraTenantId, publicSiteHost, githubFeedback, githubConnection)
 
 resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
   name: 'plan-finops-${resourceToken}'
