@@ -225,8 +225,8 @@ public sealed class JsonQueryTests
         Assert.Equal("null", Run(Vms, "0.0 / 0"));
     }
 
-    // The prompt asks for money rounded with Math.Round(x, 2), and an all-integer amount fits Math's double and decimal
-    // overloads alike, which C# calls ambiguous. The gate's calculation case (2 units at USD 3) is this expression.
+    // The prompt asks for money rounded with Math.Round(x, 2), and an all-integer amount (2 units at USD 3) fits Math's
+    // double and decimal overloads alike, which C# calls ambiguous.
     [Fact]
     public void AnIntegerAmountReachesMathAsADouble()
     {
