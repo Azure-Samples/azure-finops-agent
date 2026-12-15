@@ -194,7 +194,7 @@ public sealed class JsonQueryTests
     [InlineData("value.Select(x => x.GetType())")]
     [InlineData("value.Select(x => x.name.GetType().Assembly)")]
     [InlineData("value.Select(x => x.name.PadLeft(100000000))")]
-    [InlineData("value.Select(x => string.Concat(root.value.Select(y => y.name)))")]
+    [InlineData("value.Select(x => string.Join(\",\", root.value.Select(y => y.name)))")]
     [InlineData("value.Select(x => x.name.Replace(\"a\", x.name))")]
     [InlineData("value.Select(x => x.cost.Value.ToString(\"F999999999\"))")]
     [InlineData("value.Select(x => new string('x', 100000000))")]
@@ -206,52 +206,25 @@ public sealed class JsonQueryTests
     public void OnlyDataMembersAreCallable(string query) =>
         Assert.ThrowsAny<Exception>(() => Run(Vms, query));
 
-    // A chargeback table's top services are a joined list, and its month-over-month change divides by a month that can
-    // hold no cost. Each failed the whole query (string.Join was rejected; the serializer refused infinity), and the gate
-    // counts every failed call: the same expression in three parallel cost queries failed the Chargeback case.
+    // JSON has no infinity or NaN, and the serializer's refusal failed the whole query with its own message. A change
+    // against a zero base (a team without cost last month) is such a value: it is null, and the result says why.
     [Fact]
-    public void AJoinedListAndADivisionByZeroDoNotFailTheQuery()
+    public void ADivisionByZeroIsNullWithANoteInsteadOfAFailedQuery()
     {
-        const string cost = """{"properties":{"columns":[{"name":"PreTaxCost","type":"Number"},{"name":"UsageDate","type":"Number"},{"name":"TagValue","type":"String"},{"name":"ServiceName","type":"String"}],"rows":[[20.5,20261201,"team-a","Virtual Machines"],[3.25,20261201,"team-a","Storage"],[12.5,20261101,"team-a","Virtual Machines"],[4,20261203,"team-b","Key Vault"]]}}""";
-        const string current = "g.Where(r => r.UsageDate >= 20261201)";
+        const string cost = """{"properties":{"columns":[{"name":"PreTaxCost","type":"Number"},{"name":"UsageDate","type":"Number"},{"name":"TagValue","type":"String"}],"rows":[[23.75,20261201,"team-a"],[12.5,20261101,"team-a"],[4,20261203,"team-b"]]}}""";
+        const string current = "g.Where(r => r.UsageDate >= 20261201).Sum(r => r.PreTaxCost ?? 0)";
         const string prior = "g.Where(r => r.UsageDate < 20261201).Sum(r => r.PreTaxCost ?? 0)";
 
         var (json, note) = JsonQuery.Evaluate(JsonQuery.Parse(cost),
-            $"properties.rows.GroupBy(r => r.TagValue).Select(g => new {{ team = g.Key, top = string.Join(\", \", {current}.GroupBy(r => r.ServiceName).OrderByDescending(s => s.Sum(r => r.PreTaxCost ?? 0)).Select(s => s.Key)), changePct = Math.Round(100 * ({current}.Sum(r => r.PreTaxCost ?? 0) - {prior}) / {prior}, 1) }})",
+            $"properties.rows.GroupBy(r => r.TagValue).Select(g => new {{ team = g.Key, changePct = Math.Round(100 * ({current} - {prior}) / {prior}, 1) }})",
             48 * 1024, CancellationToken.None);
 
-        Assert.Equal("""[{"team":"team-a","top":"Virtual Machines, Storage","changePct":90},{"team":"team-b","top":"Key Vault","changePct":null}]""", json);
-        Assert.Equal("Not a number, so shown as null: 1 value (a division by zero, such as a change against a zero base). Report it as not applicable, never as zero.", note);
-        Assert.Equal("null", Run(Vms, "0.0 / 0"));
-    }
-
-    // The prompt asks for money rounded with Math.Round(x, 2), and an all-integer amount (2 units at USD 3) fits Math's
-    // double and decimal overloads alike, which C# calls ambiguous.
-    [Fact]
-    public void AnIntegerAmountReachesMathAsADouble()
-    {
-        Assert.Equal("6", Run(Vms, "Math.Round(2 * 3 * (1 - 0) * (1 + 0), 2)"));
-        Assert.Equal("""{"floor":3,"ceiling":7,"total":6}""",
-            Run(Vms, "new { floor = Math.Floor(7 / 2), ceiling = Math.Ceiling(7), total = Math.Round(2 * 3, 2, MidpointRounding.AwayFromZero) }"));
-        // A decimal amount keeps its own overload, and a query that mixes both still names its ambiguous call.
-        Assert.Equal("6", Run(Vms, "Math.Round(2 * 3m, 2)"));
-        var mixed = Assert.ThrowsAny<Exception>(() => Run(Vms, "new { a = Math.Round(2 * 3, 2), b = 2 * 3m }")).Message;
-        Assert.Contains("Ambiguous invocation of method 'Round'", mixed);
-        Assert.Contains("Write one operand as a decimal number (Math.Round(2.0 * 3, 2))", mixed);
-    }
-
-    [Fact]
-    public void AJoinIsMeteredAndStopsAtTheStringLimit()
-    {
-        var body = JsonSerializer.Serialize(new { value = Enumerable.Range(0, 20_000).Select(index => new { name = "resource-" + index }) });
-
-        Assert.Equal("\"resource-0;resource-1\"", Run(body, "string.Join(\";\", value.Take(2).Select(x => x.name))"));
-        Assert.Contains("grew beyond", Assert.ThrowsAny<Exception>(() => Run(body, "string.Join(\",\", value.Select(x => x.name))")).Message);
-        // Joining the other 19,999 names for every item is 400 million steps: the step budget ends it, not memory.
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        var runaway = Assert.Throws<TimeoutException>(() => Run(body, "value.Select(x => string.Join(\",\", root.value.Where(y => y.name != x.name).Select(y => y.name.Substring(0, 1)))).Count()"));
-        Assert.Contains("evaluation budget", runaway.Message);
-        Assert.True(started.Elapsed < TimeSpan.FromSeconds(20));
+        Assert.Equal("""[{"team":"team-a","changePct":90},{"team":"team-b","changePct":null}]""", json);
+        Assert.StartsWith("Not a number, so shown as null:", note);
+        Assert.EndsWith("never as zero.", note);
+        // A single value (0 / 0 is NaN) and a result without such a value: the first is null with the note, the second has none.
+        Assert.Equal(("null", note), JsonQuery.Evaluate(JsonQuery.Parse(Vms), "0.0 / 0", 48 * 1024, CancellationToken.None));
+        Assert.Null(JsonQuery.Evaluate(JsonQuery.Parse(Vms), "1.0 / 4", 48 * 1024, CancellationToken.None).Note);
     }
 
     [Fact]

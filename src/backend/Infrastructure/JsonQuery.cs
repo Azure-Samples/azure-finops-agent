@@ -29,10 +29,8 @@ internal static partial class JsonQuery
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(10);
     private static readonly ParsingConfig Config = Settings();
     private static readonly ParsingConfig MathConfig = Settings(nullableMath: true);
-    private static readonly ParsingConfig DoubleConfig = Settings(integersAreDouble: true);
-    private static readonly ParsingConfig DoubleMathConfig = Settings(nullableMath: true, integersAreDouble: true);
 
-    private static ParsingConfig Settings(bool nullableMath = false, bool integersAreDouble = false)
+    private static ParsingConfig Settings(bool nullableMath = false)
     {
         var config = new ParsingConfig
         {
@@ -43,27 +41,18 @@ internal static partial class JsonQuery
             NumberParseCulture = CultureInfo.InvariantCulture,
             PrioritizePropertyOrFieldOverTheType = true,
         };
-        if (nullableMath || integersAreDouble) config.ExpressionPromoter = new MathArguments(config, nullableMath, integersAreDouble);
+        if (nullableMath) config.ExpressionPromoter = new NullableArguments(config);
         return config;
     }
 
-    // nullable lets a double? argument fill a double parameter. integersAreDouble keeps an integer out of a decimal
-    // parameter: Math.Round, Floor, Ceiling and Truncate take double or decimal, so an all-integer argument (2 * 3) fits
-    // both and the call is ambiguous, although rounding money that way is what the prompt asks for. Each is used only
-    // after a Math call was rejected that way, because it also changes arithmetic elsewhere in the query (nullable turns
-    // lifted double? arithmetic into plain double arithmetic; integersAreDouble stops an integer joining a decimal).
-    private sealed class MathArguments(ParsingConfig config, bool nullable, bool integersAreDouble) : System.Linq.Dynamic.Core.Parser.ExpressionPromoter(config)
+    // Lets a double? argument fill a double parameter. Used only after a Math call rejected one, because it would also turn
+    // lifted double? arithmetic elsewhere in the query into plain double arithmetic.
+    private sealed class NullableArguments(ParsingConfig config) : System.Linq.Dynamic.Core.Parser.ExpressionPromoter(config)
     {
-        private static readonly HashSet<Type> Integers = [typeof(sbyte), typeof(byte), typeof(short), typeof(ushort), typeof(int), typeof(uint), typeof(long), typeof(ulong)];
-
-        public override Expression? Promote(Expression source, Type type, bool exact, bool convertExpression)
-        {
-            if (integersAreDouble && (Nullable.GetUnderlyingType(type) ?? type) == typeof(decimal)
-                && Integers.Contains(Nullable.GetUnderlyingType(source.Type) ?? source.Type)) return null;
-            return base.Promote(source, type, exact, convertExpression)
-                ?? (!nullable || exact || !type.IsValueType || Nullable.GetUnderlyingType(type) is not null || Nullable.GetUnderlyingType(source.Type) is not { } underlying ? null
-                    : base.Promote(Expression.Convert(source, underlying), type, exact, convertExpression));
-        }
+        public override Expression? Promote(Expression source, Type type, bool exact, bool convertExpression) =>
+            base.Promote(source, type, exact, convertExpression)
+            ?? (exact || !type.IsValueType || Nullable.GetUnderlyingType(type) is not null || Nullable.GetUnderlyingType(source.Type) is not { } underlying ? null
+                : base.Promote(Expression.Convert(source, underlying), type, exact, convertExpression));
     }
 
     /// <summary>A response body as a JSON tree: JSON as is, with column/row tables as objects; any other text as its lines.</summary>
@@ -151,38 +140,24 @@ internal static partial class JsonQuery
     private static (LambdaExpression Lambda, ParameterExpression Parameter, List<string> Absent) ParseRepaired(Node shape, string text, IReadOnlySet<string> numeric)
     {
         var absent = new List<string>();
-        var (nullableMath, integersAreDouble) = (false, false);
-        ParseException? ambiguous = null;
+        var config = Config;
         for (var attempt = 0; ; attempt++)
         {
-            var config = (nullableMath, integersAreDouble) switch
-            {
-                (false, false) => Config,
-                (true, false) => MathConfig,
-                (false, true) => DoubleConfig,
-                _ => DoubleMathConfig,
-            };
             var parameter = Expression.Parameter(shape.Clr!, "it");
             try
             {
                 return (DynamicExpressionParser.ParseLambda(config, [parameter], null, text), parameter, absent);
             }
-            catch (ParseException failure)
+            catch (ParseException error)
             {
-                // With integers kept out of decimal parameters, an integer no longer joins a decimal elsewhere in the
-                // query (2 * 3m): that query names its ambiguous Math call, as it did before, not the valid arithmetic.
-                var error = ambiguous is not null && DecimalOperands().IsMatch(failure.Message) ? ambiguous : failure;
                 var message = error.Message;
                 // A missing member followed by '.' is reported as an unknown type name; parsing only up to that member names its host type.
                 if (NestedType().Match(message) is { Success: true } nested && Probe(config, text, nested.Groups["chain"].Value, error.Position, parameter) is { } probed)
                     message = probed;
                 if (attempt < MaxRepairs && Widen(shape, message, text, absent)) { Resolve(shape, "it", numeric); continue; }
                 // Math has no double? overloads; only then are double? arguments passed as double (a null one fails with a clear message).
-                if (attempt < MaxRepairs && !nullableMath && MathOverload().IsMatch(message)) { nullableMath = true; continue; }
+                if (attempt < MaxRepairs && config == Config && MathOverload().IsMatch(message)) { config = MathConfig; continue; }
                 if (MathOverload().IsMatch(message)) message += ". Numbers are double?; unwrap them for Math with ?? (Math.Max(0, (x.a ?? 0) - (x.b ?? 0)))";
-                // An all-integer argument fits Math's double and decimal overloads alike; it is then passed as double.
-                if (attempt < MaxRepairs && !integersAreDouble && AmbiguousMath().IsMatch(message)) { (integersAreDouble, ambiguous) = (true, error); continue; }
-                if (AmbiguousMath().IsMatch(message)) message += ". Write one operand as a decimal number (Math.Round(2.0 * 3, 2))";
                 if (DuplicateName().IsMatch(message)) message += "; name each projected member once (new { x.kind, propertiesKind = x.properties.kind })";
                 // A flag a query grouped by (Resource Graph summarize ... by isLegacy) arrives as 0 or 1, which the schema shows as double?.
                 if (NumberBooleanComparison().IsMatch(message)) message += ". A member the schema shows as double? holds numbers, even a 0 or 1 flag: compare it with a number (x.legacy == 1); only a bool? member compares with true or false";
@@ -419,12 +394,6 @@ internal static partial class JsonQuery
 
     [System.Text.RegularExpressions.GeneratedRegex(@"No applicable method '\w+' exists in type 'Math'", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex MathOverload();
-
-    [System.Text.RegularExpressions.GeneratedRegex(@"Ambiguous invocation of method '\w+' in type 'Math'", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
-    private static partial System.Text.RegularExpressions.Regex AmbiguousMath();
-
-    [System.Text.RegularExpressions.GeneratedRegex(@"incompatible with operand types '(?:Decimal' and '\w+|\w+' and 'Decimal)'", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
-    private static partial System.Text.RegularExpressions.Regex DecimalOperands();
 
     [System.Text.RegularExpressions.GeneratedRegex(@"^Type '(?<chain>\w+(\.\w+)*)' not found", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex NestedType();
@@ -844,20 +813,20 @@ internal static partial class JsonQuery
 
     private static (string Json, string? Note) Serialize(object? result, int maxCharacters, Budget budget)
     {
-        _notNumbers = 0;
+        _notNumbers = false;
         var (json, note) = Write(result, maxCharacters, budget);
-        if (_notNumbers == 0) return (json, note);
-        var notNumbers = $"Not a number, so shown as null: {_notNumbers} {(_notNumbers == 1 ? "value" : "values")} (a division by zero, such as a change against a zero base). Report {(_notNumbers == 1 ? "it" : "them")} as not applicable, never as zero.";
-        return (json, note is null ? notNumbers : note + "\n" + notNumbers);
+        return _notNumbers ? (json, note is null ? NotNumbers : note + "\n" + NotNumbers) : (json, note);
     }
 
-    // JSON has no infinity or NaN, and the serializer refuses them, which failed the whole query: a month-over-month
-    // change against a month without cost is a division by zero. Such a value is written as null and counted for a note.
-    [ThreadStatic] private static int _notNumbers;
+    // JSON has no infinity or NaN and the serializer refuses them, which failed the whole query with its own message:
+    // a change against a zero base is a division by zero. Such a value is written as null and the result says so.
+    private const string NotNumbers = "Not a number, so shown as null: a value that is infinite or undefined (a division by zero, such as a change against a zero base). Report it as not applicable, never as zero.";
 
-    private static readonly JsonSerializerOptions ResultJson = new() { Converters = { new FiniteNumbers() } };
+    [ThreadStatic] private static bool _notNumbers;
 
-    private sealed class FiniteNumbers : System.Text.Json.Serialization.JsonConverter<double>
+    private static readonly JsonSerializerOptions ResultJson = new() { Converters = { new FiniteDouble(), new FiniteSingle() } };
+
+    private sealed class FiniteDouble : System.Text.Json.Serialization.JsonConverter<double>
     {
         public override double Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.GetDouble();
 
@@ -866,7 +835,22 @@ internal static partial class JsonQuery
             if (double.IsFinite(value)) writer.WriteNumberValue(value);
             else
             {
-                _notNumbers++;
+                _notNumbers = true;
+                writer.WriteNullValue();
+            }
+        }
+    }
+
+    private sealed class FiniteSingle : System.Text.Json.Serialization.JsonConverter<float>
+    {
+        public override float Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.GetSingle();
+
+        public override void Write(Utf8JsonWriter writer, float value, JsonSerializerOptions options)
+        {
+            if (float.IsFinite(value)) writer.WriteNumberValue(value);
+            else
+            {
+                _notNumbers = true;
                 writer.WriteNullValue();
             }
         }
@@ -984,23 +968,6 @@ internal static partial class JsonQuery
             }
         }
 
-        // string.Join enumerates its sequence itself and builds the whole string before anything can check it, so the
-        // query's string.Join runs here instead: every item is a step and the text stops at the string limit.
-        public string Join(object? separator, IEnumerable? values)
-        {
-            var between = Convert.ToString(separator, CultureInfo.InvariantCulture);
-            var text = new StringBuilder();
-            var first = true;
-            foreach (var value in values ?? Array.Empty<object?>())
-            {
-                Step();
-                if (!first) text.Append(between);
-                first = false;
-                text.Append(Convert.ToString(value, CultureInfo.InvariantCulture));
-                if (text.Length > MaxText) throw new InvalidOperationException($"A string in the query grew beyond {MaxText} characters.");
-            }
-            return Text(text.ToString())!;
-        }
     }
 
     // Only data access, LINQ operators and plain value helpers are callable; every LINQ source is metered.
@@ -1035,11 +1002,6 @@ internal static partial class JsonQuery
         protected override Expression VisitMethodCall(MethodCallExpression node)
         {
             var method = node.Method;
-            // A list in one cell (each team's top services) is string.Join over a short sequence; Budget.Join meters it.
-            if (method.DeclaringType == typeof(string) && method.IsStatic && method.Name == nameof(string.Join) && node.Arguments.Count == 2
-                && typeof(IEnumerable).IsAssignableFrom(node.Arguments[1].Type) && node.Arguments[1].Type != typeof(string))
-                return Expression.Call(Expression.Constant(budget), nameof(Budget.Join), null,
-                    Expression.Convert(Visit(node.Arguments[0])!, typeof(object)), Expression.Convert(Visit(node.Arguments[1])!, typeof(IEnumerable)));
             if (!Allowed(method.DeclaringType) || Unbounded.Contains(method.Name) || method.Name == nameof(GetType)
                 || method.DeclaringType == typeof(string) && method.IsStatic && method.GetParameters().Any(parameter => parameter.ParameterType != typeof(string) && typeof(IEnumerable).IsAssignableFrom(parameter.ParameterType))
                 || method.Name == nameof(string.Replace) && method.DeclaringType == typeof(string) && !(node.Arguments.Count == 2 && node.Arguments[1] is ConstantExpression { Value: string or char } replacement && $"{replacement.Value}".Length <= 64)
