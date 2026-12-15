@@ -56,6 +56,11 @@ public class UserTokens
     /// and scheduled job runs never hydrate it.</summary>
     public string? GitHubToken { get => _gitHubToken; set => _gitHubToken = value; }
 
+    private volatile string? _gitHubTokenRefused;
+    /// <summary>A GitHub token that GitHub answered 401 to (revoked or expired there). The session that still holds it
+    /// is no longer connected, which its next chat request or status read acts on.</summary>
+    public string? GitHubTokenRefused { get => _gitHubTokenRefused; set => _gitHubTokenRefused = value; }
+
     /// <summary>Expiry of <see cref="AzureToken"/>, or null if unknown.</summary>
     public DateTimeOffset? AzureTokenExpiry
     {

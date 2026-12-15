@@ -366,6 +366,10 @@ public static class ChatEndpoints
             }
             var connectionContext = ConnectionContext(connectedApis, cachedAzureScopes, azureTenantId, entraOid,
                 GitHubConnection.ContextHint(gitHubAccount));
+            // A turn can run for minutes, and the session middleware writes a changed session back whole when the request
+            // ends. Everything this request changed is written now and the session is not touched again, so that late
+            // write cannot undo a sign-in, consent or disconnect another request made while the turn ran.
+            await ctx.Session.CommitAsync(ctx.RequestAborted);
 
             // Surface any files the user has dropped into this session so the LLM
             // immediately knows the fileIds it can pass to QueryUploadedFile.

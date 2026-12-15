@@ -58,10 +58,10 @@ internal static partial class GitHubConnection
     }
 
     /// <summary>
-    /// The session's GitHub connection when it belongs to this app user and its token has not expired; otherwise null,
-    /// and what remains of an unusable connection is removed.
+    /// The session's GitHub connection when it belongs to this app user, its token has not expired and GitHub has not
+    /// refused that token (<paramref name="refused"/>); otherwise null, and what remains of an unusable connection is removed.
     /// </summary>
-    internal static (GitHubAccount Account, string Token, DateTimeOffset? Expiry)? Read(ISession session, long userId)
+    internal static (GitHubAccount Account, string Token, DateTimeOffset? Expiry)? Read(ISession session, long userId, string? refused = null)
     {
         var token = session.GetString(TokenKey);
         var json = session.GetString(AccountKey);
@@ -79,7 +79,7 @@ internal static partial class GitHubConnection
             && DateTimeOffset.TryParse(expiryText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var until))
             (expiry, readable) = (until, true);
         if (string.IsNullOrEmpty(token) || account is null || !IsName(account.Login) || account.Owner != userId
-            || !readable || expiry <= DateTimeOffset.UtcNow)
+            || !readable || expiry <= DateTimeOffset.UtcNow || token == refused)
         {
             Clear(session);
             return null;
@@ -90,7 +90,9 @@ internal static partial class GitHubConnection
     /// <summary>Copies the session's connection, or its absence, into the user's token bag and returns the account.</summary>
     internal static GitHubAccount? Apply(ISession session, long userId, UserTokens tokens)
     {
-        var connection = Read(session, userId);
+        var connection = Read(session, userId, tokens.GitHubTokenRefused);
+        // A connection made since then carries another token, so the refused one need not be remembered.
+        if (connection is not null) tokens.GitHubTokenRefused = null;
         tokens.GitHubToken = connection?.Token;
         tokens.GitHubTokenExpiry = connection?.Expiry;
         return connection?.Account;
@@ -153,6 +155,6 @@ internal static partial class GitHubConnection
     private static string? Text(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}\z", RegexOptions.CultureInvariant)]
     private static partial Regex Name();
 }

@@ -113,6 +113,8 @@ public static partial class GitHubAuthEndpoints
                     ? ([], [], false) : GitHubConnection.Installations(installations.RootElement);
                 GitHubConnection.Save(ctx.Session, token, expiry,
                     new GitHubAccount(userId, login!, organizations, enterprises, installations is not null, truncated));
+                // A new sign-in replaces whatever GitHub refused before.
+                if (telemetry.UserTokens.TryGetValue(userId, out var bag)) bag.GitHubTokenRefused = null;
                 logger.LogInformation("GitHub connected; organizations={Organizations} enterprises={Enterprises}",
                     organizations.Length, enterprises.Length);
                 return Results.Redirect("/");
@@ -128,8 +130,12 @@ public static partial class GitHubAuthEndpoints
         app.MapGet("/auth/github/status", (HttpContext ctx) =>
         {
             if (!options.IsConfigured) return Results.Json(new { configured = false, connected = false });
-            var account = SessionIdentity.TryResolve(ctx, out var userId, out _, out _, out _)
-                ? GitHubConnection.Read(ctx.Session, userId)?.Account : null;
+            GitHubAccount? account = null;
+            if (SessionIdentity.TryResolve(ctx, out var userId, out _, out _, out _))
+            {
+                telemetry.UserTokens.TryGetValue(userId, out var tokens);
+                account = GitHubConnection.Read(ctx.Session, userId, tokens?.GitHubTokenRefused)?.Account;
+            }
             return account is null
                 ? Results.Json(new { configured = true, connected = false })
                 : Results.Json(new
@@ -192,6 +198,6 @@ public static partial class GitHubAuthEndpoints
     private static string? Text(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    [GeneratedRegex(@"^[a-z][a-z_]{0,63}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^[a-z][a-z_]{0,63}\z", RegexOptions.CultureInvariant)]
     private static partial Regex OAuthError();
 }

@@ -21,6 +21,7 @@ public sealed class SessionEndpointTests : IAsyncLifetime
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "finops-session-endpoints-" + Guid.NewGuid().ToString("N"));
     private readonly List<string> _owned = [];
+    private readonly TaskCompletionSource _hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private AgentSessionFactory _factory = null!;
     private WebApplication _app = null!;
     private HttpClient _client = null!;
@@ -43,6 +44,18 @@ public sealed class SessionEndpointTests : IAsyncLifetime
             if (context.Request.Headers.TryGetValue("X-Test-User", out var id))
                 context.Session.SetString("user", JsonSerializer.Serialize(new { id = long.Parse(id.ToString()), login = "signed-out" }));
             await next();
+        });
+        // Keeps a request open after its handler returned, as a running turn keeps /api/chat open.
+        _app.Use(async (context, next) =>
+        {
+            await next();
+            if (context.Request.Headers.ContainsKey("X-Test-Hold")) await _hold.Task;
+        });
+        _app.MapGet("/test/session", (HttpContext context) => Results.Json(context.Session.Keys.Order(StringComparer.Ordinal)));
+        _app.MapPost("/test/session", (HttpContext context, string key) =>
+        {
+            context.Session.SetString(key, "set");
+            return Results.NoContent();
         });
         _app.MapSessionEndpoints(_factory, telemetry, new JobStore(NullLogger.Instance), NullLogger.Instance);
         var options = new MicrosoftOAuthOptions();
@@ -80,6 +93,42 @@ public sealed class SessionEndpointTests : IAsyncLifetime
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
         Assert.False(string.IsNullOrWhiteSpace(json.RootElement.GetProperty("error").GetString()));
+    }
+
+    // ASP.NET writes a changed session back whole when its request ends, and a chat request stays open for the whole turn.
+    // Without a commit before the turn, that late write erased what another request had put in the session meanwhile, so
+    // connecting GitHub (or consenting to an Azure tier) during a turn was undone when the turn ended.
+    [Fact]
+    public async Task ASessionChangeMadeWhileATurnRunsSurvivesTheTurn()
+    {
+        var browser = NewBrowser();
+        string? cookie = null;
+        async Task<HttpResponseMessage> SendAsync(HttpMethod method, string url, string? json = null, bool hold = false)
+        {
+            var request = new HttpRequestMessage(method, url);
+            request.Headers.Add("X-Test-User", browser.ToString());
+            if (cookie is not null) request.Headers.Add("Cookie", cookie);
+            if (hold) request.Headers.Add("X-Test-Hold", "1");
+            if (json is not null) request.Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+            var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            if (response.Headers.TryGetValues("Set-Cookie", out var cookies)) cookie = cookies.First().Split(';')[0];
+            return response;
+        }
+        using (await SendAsync(HttpMethod.Get, "/test/session")) { }
+        Assert.NotNull(cookie);
+
+        // This turn ends at once, because its approval matches no pending change, but its request is kept open.
+        using var chat = await SendAsync(HttpMethod.Post, "/api/chat",
+            """{"prompt":"Synthetic question","approval":{"requestId":"synthetic-none","approved":true}}""", hold: true);
+        Assert.Equal(HttpStatusCode.OK, chat.StatusCode);
+        using (var meanwhile = await SendAsync(HttpMethod.Post, "/test/session?key=connected_meanwhile"))
+            Assert.Equal(HttpStatusCode.NoContent, meanwhile.StatusCode);
+        _hold.SetResult();
+        Assert.Contains("approval_stale", await chat.Content.ReadAsStringAsync());
+        _owned.Add((await _factory.GetCurrentOrCreateAsync(browser, "signed-out", null, null)).WorkingDirectory);
+
+        using var after = await SendAsync(HttpMethod.Get, "/test/session");
+        Assert.Equal("""["connected_meanwhile","user"]""", await after.Content.ReadAsStringAsync());
     }
 
     [Fact]

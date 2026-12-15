@@ -437,9 +437,10 @@ public static partial class HttpHelper
     /// <summary>
     /// Returns a standardized 401 error message when a token is missing.
     /// </summary>
-    public static string TokenMissing(string tokenName, Activity? activity, string telemetryPrefix, string? graphTier = null)
+    public static string TokenMissing(string tokenName, Activity? activity, string telemetryPrefix, string? graphTier = null,
+        bool refused = false)
     {
-        activity?.SetTag($"{telemetryPrefix}.result", "not_connected");
+        activity?.SetTag($"{telemetryPrefix}.result", refused ? "token_refused" : "not_connected");
         activity?.SetStatus(ActivityStatusCode.Error, $"{tokenName} not connected");
         var tiers = tokenName switch
         {
@@ -464,7 +465,9 @@ public static partial class HttpHelper
             {
                 code = "consent_required",
                 resource = tokenName,
-                message = gitHub
+                message = gitHub && refused
+                    ? "GitHub no longer accepts this GitHub connection: its access was revoked or has expired there, so the read failed and what it holds is unknown. The user connects their GitHub account again with the button below; an existing Azure connection need not be disconnected."
+                    : gitHub
                     ? "GitHub is not connected in this browser session, so nothing was sent. The user connects their GitHub account with the button below; an existing Azure connection need not be disconnected."
                     : "The required resource token is unavailable. Grant the matching delegated access below; an existing Azure connection need not be disconnected."
             },

@@ -380,6 +380,10 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         if (uri is null)
             return "HTTP 400 BadRequest\nurl must be an ARM path starting with / or an absolute https:// URL without credentials, fragment or custom port. No request was sent.";
         var service = Classify(uri);
+        // The GitHub token goes only to a billing path written plainly. Uri resolves dot segments and decodes characters,
+        // so a url that becomes a billing path only after that is refused rather than sent to another path than it shows.
+        if (service == Service.GitHub && (HasDotSegment(url) || url!.Split('?', 2)[0].Contains('%')))
+            return "HTTP 400 BadRequest\nA GitHub billing url is written plainly, without . or .. segments or percent-encoding in its path. No request was sent.";
         var prefix = service.ToString().ToLowerInvariant();
         activity?.SetTag("query.service", prefix);
         var (httpMethod, methodError) = HttpHelper.ResolveMethod(string.IsNullOrWhiteSpace(method) ? "GET" : method, activity, prefix);
@@ -428,8 +432,9 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     private static partial Regex StorageHost();
 
     // GitHub's billing API (usage reports, budgets, cost centers) of one enterprise, organization or user, plus the
-    // installations the connected user can reach. Names and segments are plain, so an encoded or dotted path never matches.
-    [GeneratedRegex(@"^/(?:(?:enterprises|organizations|users)/[A-Za-z0-9][A-Za-z0-9_-]*/settings/billing(?:/[A-Za-z0-9_-]+)+|user/installations)/?$", RegexOptions.CultureInvariant)]
+    // installations the connected user can reach. Names and segments are plain. Uri has already resolved dot segments and
+    // decoded characters in the path this is matched against, so SendAsync refuses a url that was not written that way.
+    [GeneratedRegex(@"^/(?:(?:enterprises|organizations|users)/[A-Za-z0-9][A-Za-z0-9_-]*/settings/billing(?:/[A-Za-z0-9_-]+)+|user/installations)/?\z", RegexOptions.CultureInvariant)]
     private static partial Regex GitHubBillingPath();
 
     private async Task<string> ArmAsync(Uri uri, HttpMethod method, string? body, int maxPages, bool timestamp,
@@ -842,8 +847,22 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         var token = tokens.GitHubToken;
         if (string.IsNullOrEmpty(token) || tokens.GitHubTokenExpiry <= DateTimeOffset.UtcNow)
             return HttpHelper.TokenMissing("GitHubToken", activity, "github");
-        return WithGitHubAccessNote(await HttpHelper.SendWithRetryAsync(uri.AbsoluteUri, token, activity, "github", HttpMethod.Get,
-            includeTimestamp: timestamp, extraHeaders: GitHubHeaders(), cancellationToken: cancellationToken));
+        return AfterGitHubRead(await HttpHelper.SendWithRetryAsync(uri.AbsoluteUri, token, activity, "github", HttpMethod.Get,
+            includeTimestamp: timestamp, extraHeaders: GitHubHeaders(), cancellationToken: cancellationToken), token, tokens, activity);
+    }
+
+    /// <summary>
+    /// GitHub answers 401 when the token was revoked or has expired there, so the connection is over: the token leaves
+    /// the user's token bag, which remembers it so that the session still holding it reads as not connected, and the
+    /// result offers the Connect GitHub button. Any other refusal gets the note on what to check.
+    /// </summary>
+    internal static string AfterGitHubRead(string response, string token, UserTokens tokens, Activity? activity)
+    {
+        if (!response.StartsWith("HTTP 401", StringComparison.Ordinal)) return WithGitHubAccessNote(response);
+        tokens.GitHubTokenRefused = token;
+        tokens.GitHubToken = null;
+        tokens.GitHubTokenExpiry = null;
+        return HttpHelper.TokenMissing("GitHubToken", activity, "github", refused: true);
     }
 
     private static bool InScheduledRun() =>
@@ -857,19 +876,18 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     };
 
     // GitHub answers a billing read it refuses with 403 or 404 and no reason (a missing app installation, permission or
-    // role and a wrong name all look alike) and a revoked connection with 401, so the note says what to check. The
-    // permissions and roles are those of https://docs.github.com/rest/billing/usage.
+    // role and a wrong name all look alike), so the note says what to check. The permissions and roles are those of
+    // https://docs.github.com/rest/billing/usage. A 401 is no refusal of the read but the end of the connection (AfterGitHubRead).
     internal static readonly IReadOnlyDictionary<string, string> GitHubAccessNote = new Dictionary<string, string>
     {
-        ["meaning"] = "GitHub refused this read, so what it holds is unknown, not zero. GitHub answers 403 or 404 without a reason when the connected account may not read this billing data or the name is wrong, and 401 when the connection was revoked.",
+        ["meaning"] = "GitHub refused this read, so what it holds is unknown, not zero. GitHub answers 403 or 404 without a reason when the connected account may not read this billing data or the name is wrong.",
         ["check"] = "The name is the enterprise slug, organization or user name as GitHub writes it (GET https://api.github.com/user/installations lists the organizations and enterprises this connection reaches). This deployment's GitHub App is installed there with its billing permission: Administration (read) for an organization, Enterprise billing (read) for an enterprise, Plan (read) for the user's own account. The connected GitHub user is an owner or billing manager of that enterprise or an owner of that organization. An organization that enforces SAML single sign-on also needs an active SAML session: the user signs in to it on github.com, then disconnects and connects GitHub again.",
-        ["howToGet"] = "An owner of the organization or enterprise installs the GitHub App and assigns the role; connecting GitHub again grants neither. After a 401, the user disconnects GitHub in the sidebar and connects it again.",
+        ["howToGet"] = "An owner of the organization or enterprise installs the GitHub App and assigns the role; connecting GitHub again grants neither.",
         ["source"] = "https://docs.github.com/rest/billing/usage",
     };
 
     internal static string WithGitHubAccessNote(string response) =>
-        (response.StartsWith("HTTP 401", StringComparison.Ordinal) || response.StartsWith("HTTP 403", StringComparison.Ordinal)
-            || response.StartsWith("HTTP 404", StringComparison.Ordinal))
+        (response.StartsWith("HTTP 403", StringComparison.Ordinal) || response.StartsWith("HTTP 404", StringComparison.Ordinal))
         && !response.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
             ? AnnotateRoot(response, "_access", GitHubAccessNote) : response;
 

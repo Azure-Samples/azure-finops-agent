@@ -83,6 +83,79 @@ public sealed class GitHubConnectionTests
         Assert.StartsWith(refusal, await QueryAsync(tokens, gitHubConnection: true, "https://api.github.com/enterprises/contoso-inc/settings/billing/budgets", method));
     }
 
+    // Uri resolves dot segments and decodes characters before the path is matched, so each of these became a billing
+    // path and would have carried the token, although the call showed another url.
+    [Theory]
+    [InlineData("https://api.github.com/repos/a/../../organizations/contoso/settings/billing/usage")]
+    [InlineData("https://api.github.com/organizations/contoso/settings/billing/./usage")]
+    [InlineData("https://api.github.com/organizations/contoso/settings/billing/%2e/usage")]
+    [InlineData("https://api.github.com/organizations/contoso/settings/billing/x/%2e%2e/usage")]
+    [InlineData("https://api.github.com/organizations/contoso/settings/billing/%75sage")]
+    public async Task ABillingUrlThatIsNotWrittenPlainlyIsRefused(string url)
+    {
+        Assert.Equal(AzureQueryTools.Service.GitHub, AzureQueryTools.Classify(AzureQueryTools.ResolveTarget(url)!));
+
+        var result = await QueryAsync(new UserTokens { UserId = 101, GitHubToken = "synthetic-test-only" }, gitHubConnection: true, url);
+
+        Assert.StartsWith("HTTP 400 BadRequest\nA GitHub billing url is written plainly", result);
+        Assert.EndsWith("No request was sent.", result);
+    }
+
+    // GitHub answers 401 once a token was revoked or has expired there. The token used to stay in the session and the
+    // token bag, so the page kept saying connected and every read failed until the user disconnected by hand.
+    [Fact]
+    public void A401FromGitHubEndsTheConnection()
+    {
+        var tokens = new UserTokens { UserId = 101, GitHubToken = "synthetic-test-only", GitHubTokenExpiry = DateTimeOffset.UtcNow.AddHours(1) };
+        var result = AzureQueryTools.AfterGitHubRead("HTTP 401 Unauthorized\n{\"message\":\"Bad credentials\"}", "synthetic-test-only", tokens, null);
+
+        Assert.StartsWith("HTTP 401 Unauthorized\n", result);
+        Assert.Contains("GitHub no longer accepts this GitHub connection", result);
+        Assert.DoesNotContain("Bad credentials", result);
+        Assert.Equal("""{"label":"Connect GitHub","href":"/auth/github"}""", JsonSerializer.Serialize(Assert.Single(HttpHelper.ConsentActions(result))));
+        Assert.Equal((null, null, "synthetic-test-only"), (tokens.GitHubToken, tokens.GitHubTokenExpiry, tokens.GitHubTokenRefused));
+
+        // Any other refusal keeps the connection and says what to check.
+        var kept = new UserTokens { UserId = 101, GitHubToken = "synthetic-test-only" };
+        Assert.Contains("\"_access\":", AzureQueryTools.AfterGitHubRead("HTTP 404 NotFound\n{\"message\":\"Not Found\"}", "synthetic-test-only", kept, null));
+        Assert.Equal(("synthetic-test-only", null), (kept.GitHubToken, kept.GitHubTokenRefused));
+    }
+
+    [Fact]
+    public async Task ATokenGitHubRefusedIsNoConnectionUntilTheUserSignsInAgain()
+    {
+        var telemetry = new AiTelemetry();
+        await using var app = await StartAsync(new GitHubOAuthOptions { ClientId = "Iv23synthetic", ClientSecret = "synthetic-secret" }, new FakeGitHub(), telemetry);
+        var browser = new Browser(app.GetTestClient()) { User = 7 };
+        var granted = await browser.AuthorizeAsync();
+        Assert.Equal("/", await browser.LocationAsync($"/auth/github/callback?code=synthetic-code&state={granted["state"]}"));
+        using (var chat = JsonDocument.Parse(await browser.TextAsync("/test/connection")))
+            Assert.Equal("ghu_synthetic", chat.RootElement.GetProperty("token").GetString());
+
+        // The page and the next chat request see no connection, and the session lets go of the token.
+        AzureQueryTools.AfterGitHubRead("HTTP 401 Unauthorized\n{}", "ghu_synthetic", telemetry.UserTokens[7], null);
+        Assert.Equal("""{"configured":true,"connected":false}""", await browser.TextAsync("/auth/github/status"));
+        using (var chat = JsonDocument.Parse(await browser.TextAsync("/test/connection")))
+        {
+            Assert.Equal(JsonValueKind.Null, chat.RootElement.GetProperty("token").ValueKind);
+            Assert.Equal(["user"], chat.RootElement.GetProperty("keys").EnumerateArray().Select(key => key.GetString()));
+        }
+
+        var again = await browser.AuthorizeAsync();
+        Assert.Equal("/", await browser.LocationAsync($"/auth/github/callback?code=synthetic-code&state={again["state"]}"));
+        Assert.StartsWith("{\"configured\":true,\"connected\":true,\"login\":\"octocat\"", await browser.TextAsync("/auth/github/status"));
+    }
+
+    // "$" also matches before a final line break, which a name or an error code never has.
+    [Fact]
+    public void ANameOrErrorCodeWithALineBreakIsNotOne()
+    {
+        Assert.True(GitHubConnection.IsName("octocat"));
+        Assert.False(GitHubConnection.IsName("octocat\n"));
+        Assert.Equal("access_denied", GitHubAuthEndpoints.ErrorCode("access_denied"));
+        Assert.Equal("failed", GitHubAuthEndpoints.ErrorCode("access_denied\n"));
+    }
+
     [Fact]
     public async Task AScheduledRunCannotReadGitHub()
     {
