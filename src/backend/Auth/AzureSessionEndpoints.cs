@@ -184,6 +184,10 @@ public static class AzureSessionEndpoints
                 }
             }
 
+            // The discovery below takes a second or two, and the session middleware writes a changed session back whole
+            // when the request ends. What this request changed so far (a refreshed token, the derived user) is written
+            // now, so that late write cannot undo what another request did meanwhile, such as connecting GitHub.
+            await ctx.Session.CommitAsync();
             var (subscriptions, managementGroups) = await DiscoverScopesAsync(httpFactory.CreateClient(), token, logger);
 
             var connectedApis = new List<string>
@@ -205,7 +209,10 @@ public static class AzureSessionEndpoints
             // exposing the result to the agent avoids another GET /subscriptions
             // and enables one cross-subscription cost tool call. Keep the cache
             // bounded so very large estates do not bloat every model prompt.
-            ctx.Session.SetString("azure_scope_context", ScopeContext(subscriptions, managementGroups, scopeOwnerOid, scopeTenantId));
+            // Written only when it changed: an unchanged page load then leaves the session alone.
+            var scopeContext = ScopeContext(subscriptions, managementGroups, scopeOwnerOid, scopeTenantId);
+            if (ctx.Session.GetString("azure_scope_context") != scopeContext)
+                ctx.Session.SetString("azure_scope_context", scopeContext);
 
             return Results.Json(new
             {

@@ -7,6 +7,7 @@ using AzureFinOps.Dashboard.Auth;
 using AzureFinOps.Dashboard.Infrastructure;
 using AzureFinOps.Dashboard.Observability;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.AspNetCore.WebUtilities;
@@ -115,6 +116,11 @@ public sealed class GitHubConnectionTests
         Assert.Equal("""{"label":"Connect GitHub","href":"/auth/github"}""", JsonSerializer.Serialize(Assert.Single(HttpHelper.ConsentActions(result))));
         Assert.Equal((null, null, "synthetic-test-only"), (tokens.GitHubToken, tokens.GitHubTokenExpiry, tokens.GitHubTokenRefused));
 
+        // A 401 for an earlier token leaves the token of a newer sign-in in place.
+        var renewed = new UserTokens { UserId = 101, GitHubToken = "synthetic-newer" };
+        AzureQueryTools.AfterGitHubRead("HTTP 401 Unauthorized\n{}", "synthetic-test-only", renewed, null);
+        Assert.Equal("synthetic-newer", renewed.GitHubToken);
+
         // Any other refusal keeps the connection and says what to check.
         var kept = new UserTokens { UserId = 101, GitHubToken = "synthetic-test-only" };
         Assert.Contains("\"_access\":", AzureQueryTools.AfterGitHubRead("HTTP 404 NotFound\n{\"message\":\"Not Found\"}", "synthetic-test-only", kept, null));
@@ -144,6 +150,65 @@ public sealed class GitHubConnectionTests
         var again = await browser.AuthorizeAsync();
         Assert.Equal("/", await browser.LocationAsync($"/auth/github/callback?code=synthetic-code&state={again["state"]}"));
         Assert.StartsWith("{\"configured\":true,\"connected\":true,\"login\":\"octocat\"", await browser.TextAsync("/auth/github/status"));
+    }
+
+    // /auth/azure/status lists the subscriptions on every page load, which takes a second or two, and it used to write
+    // the session each time. ASP.NET writes a changed session back whole when the request ends, so a GitHub sign-in
+    // started meanwhile lost its state (the callback answered 403) and a disconnect was undone.
+    [Fact]
+    public async Task ThePageLoadStatusReadDoesNotUndoWhatHappenedMeanwhile()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "finops-status-session-" + Guid.NewGuid().ToString("N"));
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Logging.ClearProviders();
+        builder.Services.AddDistributedMemoryCache();
+        builder.Services.AddSession();
+        builder.Services.AddSingleton<IHttpClientFactory>(new Factory(new EmptyArm()));
+        await using var app = builder.Build();
+        app.UseSession();
+        app.Use(async (context, next) =>
+        {
+            await next();
+            if (!context.Request.Query.ContainsKey("hold")) return;
+            reached.TrySetResult();
+            await hold.Task;
+        });
+        var options = new MicrosoftOAuthOptions();
+        var identity = new PersistentIdentity(new EphemeralDataProtectionProvider(), NullLogger<PersistentIdentity>.Instance, root);
+        var tokenStore = new SessionTokenStore(options, new EntraClientCredentials(options, NullLogger<EntraClientCredentials>.Instance), identity,
+            NullLogger<SessionTokenStore>.Instance);
+        app.MapAzureSessionEndpoints(tokenStore, new AiTelemetry(), identity, NullLogger.Instance);
+        app.MapGet("/test/session", (HttpContext context) => Results.Json(context.Session.Keys.Order(StringComparer.Ordinal)));
+        app.MapPost("/test/session", (HttpContext context, string key) =>
+        {
+            context.Session.SetString(key, "synthetic-test-only");
+            return Results.NoContent();
+        });
+        await app.StartAsync();
+        try
+        {
+            var browser = new Browser(app.GetTestClient());
+            Assert.Equal(HttpStatusCode.NoContent, (await browser.SendAsync(HttpMethod.Post, "/test/session?key=azure_token")).StatusCode);
+            // The first read stores what it discovered; a later one finds it unchanged.
+            Assert.Contains("\"connected\":true", await browser.TextAsync("/auth/azure/status"));
+
+            var pageLoad = browser.SendAsync(HttpMethod.Get, "/auth/azure/status?hold=1");
+            await reached.Task;
+            Assert.Equal(HttpStatusCode.NoContent, (await browser.SendAsync(HttpMethod.Post, "/test/session?key=connected_meanwhile")).StatusCode);
+            hold.SetResult();
+            Assert.Equal(HttpStatusCode.OK, (await pageLoad).StatusCode);
+
+            Assert.Equal("""["azure_scope_context","azure_token","connected_meanwhile"]""", await browser.TextAsync("/test/session"));
+        }
+        finally
+        {
+            await app.StopAsync();
+            try { Directory.Delete(root, recursive: true); }
+            catch (DirectoryNotFoundException) { }
+        }
     }
 
     // "$" also matches before a final line break, which a name or an error code never has.
@@ -433,6 +498,13 @@ public sealed class GitHubConnectionTests
                 ? new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{}", Encoding.UTF8, "application/json") }
                 : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
         }
+    }
+
+    /// <summary>Azure Resource Manager with nothing to list.</summary>
+    private sealed class EmptyArm : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"value":[]}""", Encoding.UTF8, "application/json") });
     }
 
     private sealed class Factory(HttpMessageHandler handler) : IHttpClientFactory

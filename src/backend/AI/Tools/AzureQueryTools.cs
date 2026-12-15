@@ -860,8 +860,12 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     {
         if (!response.StartsWith("HTTP 401", StringComparison.Ordinal)) return WithGitHubAccessNote(response);
         tokens.GitHubTokenRefused = token;
-        tokens.GitHubToken = null;
-        tokens.GitHubTokenExpiry = null;
+        // The bag may already hold the token of a newer sign-in, which this answer says nothing about.
+        if (tokens.GitHubToken == token)
+        {
+            tokens.GitHubToken = null;
+            tokens.GitHubTokenExpiry = null;
+        }
         return HttpHelper.TokenMissing("GitHubToken", activity, "github", refused: true);
     }
 

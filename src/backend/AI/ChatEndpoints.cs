@@ -368,8 +368,9 @@ public static class ChatEndpoints
                 GitHubConnection.ContextHint(gitHubAccount));
             // A turn can run for minutes, and the session middleware writes a changed session back whole when the request
             // ends. Everything this request changed is written now and the session is not touched again, so that late
-            // write cannot undo a sign-in, consent or disconnect another request made while the turn ran.
-            await ctx.Session.CommitAsync(ctx.RequestAborted);
+            // write cannot undo a sign-in, consent or disconnect another request made while the turn ran. The request's
+            // own cancellation is not passed: a browser that left during a token refresh still gets its turn.
+            await ctx.Session.CommitAsync();
 
             // Surface any files the user has dropped into this session so the LLM
             // immediately knows the fileIds it can pass to QueryUploadedFile.
