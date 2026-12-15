@@ -57,8 +57,11 @@ export const CATALOG_EXPECTATIONS = Object.freeze({
         "Case expectation: no cell in the column for what each step needs is only a general phrase such as 'eligible plan', 'existing licenses' or 'appropriate permissions'; each names the license, preview opt-in or admin role that the sources the agent read give for that step, or says it is unconfirmed. Each step's tool links the Microsoft Learn page the agent read for that step.",
     "Which AI model is best value?":
         "Case expectation: the Anthropic row carries Claude's per-1M input and output rates from Anthropic's pricing page, which Microsoft Learn says Foundry bills Claude models from, never 'no published price'; and the best-value pick follows a measure the answer states (quality score per USD of a blended per-1M price at a stated input-to-output mix), computed from the table's own figures.",
+    // Until 15 December 2026 this expected the saving on the VM's whole cost. In the evaluation tenant most of that cost
+    // is Microsoft Defender for Cloud, which a move to another region does not change, so the expected saving was
+    // several times what the move saves and larger than the answer's own 730-hour ceiling.
     "Cheaper regions for my top 5 VMs":
-        "Case expectation: a VM's monthly saving follows what it actually cost in the period that was read (that cost times one minus the new rate over the current rate); a full-month (730-hour) difference appears only as the ceiling for a VM that ran all month.",
+        "Case expectation: a VM's saving follows what its compute actually cost in the period that was read (the cost of its Virtual Machines meter in that period times one minus the new rate over the current rate), never its whole cost, which also holds charges a move to another region does not change, such as Microsoft Defender for Cloud. The saving is given for the period that was read, never scaled up to a longer one; a full-month (730-hour) difference appears only as the ceiling for a VM that runs all month.",
     // A start-page card since the November 2026 audit, in which 3 of the 8 signed-in people typed this request and
     // retried it across six chats.
     "FinOps assessment report":
