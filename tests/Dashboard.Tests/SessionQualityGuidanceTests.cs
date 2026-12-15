@@ -336,6 +336,18 @@ public sealed class SessionQualityGuidanceTests
             "Math.Round(100.0 * data.Sum(r => r.owner ?? 0) / data.Sum(r => r.total ?? 0), 1)", null, CancellationToken.None));
     }
 
+    // The agent inventory card failed the AI quality report five times in a row once its expectation asked for the
+    // licence the sources give, for unread sources by name and for a concrete owner procedure (15 December 2026).
+    [Fact]
+    public void APrerequisiteTableNamesTheProductsLicenceItsOwnersAndWhatWasNotChecked()
+    {
+        Assert.Contains("A step done in a product needs that product's own license, opt-in and role as well", Prompt);
+        Assert.Contains("is written as not checked, with that page's name", Prompt);
+        Assert.Contains("in one closing note: what the pages read do not document, and the sources not checked, each by name", Prompt);
+        Assert.Contains("the owners and sponsors of an agent identity in Microsoft Entra Agent ID", Prompt);
+        Assert.Contains("the configuration guide of one other-cloud platform the searches returned", Prompt);
+    }
+
     [Fact]
     public void WebSearchIsOnByDefaultAndScopedToPublicNews()
     {
