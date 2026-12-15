@@ -30,7 +30,7 @@ jobs:
       - name: Backend and Python regressions
         run: |
           docker run --rm -v "$PWD:/workspace" -w /workspace \
-            mcr.microsoft.com/dotnet/sdk:10.0 bash -ec '
+            mcr.microsoft.com/dotnet/sdk:11.0 bash -ec '
               for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.sources; do
                 if [ -f "$f" ]; then sed -i -E "s#//(archive|security)\.ubuntu\.com/#//azure.archive.ubuntu.com/#g" "$f"; fi
               done

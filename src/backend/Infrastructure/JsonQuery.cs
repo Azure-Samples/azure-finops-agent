@@ -113,9 +113,23 @@ internal static partial class JsonQuery
         }
     }
 
-    // A double? unwrapped for Math (MathConfig) was null in the data.
+    // A double? unwrapped for Math (MathConfig) was null in the data. The runtime words that error itself and reworded
+    // it in .NET 11 ("Nullable object must have a value." before), so the text to recognize is taken from the runtime.
     private static bool NullMath(Exception error) =>
-        error is InvalidOperationException && error.Message.StartsWith("Nullable object must have a value", StringComparison.Ordinal);
+        error is InvalidOperationException && string.Equals(error.Message, EmptyNullableMessage(), StringComparison.Ordinal);
+
+    private static string EmptyNullableMessage()
+    {
+        double? none = null;
+        try
+        {
+            return none!.Value.ToString(CultureInfo.InvariantCulture);
+        }
+        catch (InvalidOperationException error)
+        {
+            return error.Message;
+        }
+    }
 
     private static InvalidOperationException NullMathError(Exception error) =>
         new("A null number was passed to Math; unwrap it with ?? (Math.Max(0, x.a ?? 0)).", error);

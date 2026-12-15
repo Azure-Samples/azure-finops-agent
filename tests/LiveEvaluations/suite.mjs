@@ -1189,7 +1189,7 @@ export async function executeCase(
             "dotnet",
             [
                 process.env.EVAL_RUNNER_DLL ??
-                    "tests/LiveEvaluations/bin/Release/net10.0/LiveEvaluations.dll",
+                    "tests/LiveEvaluations/bin/Release/net11.0/LiveEvaluations.dll",
             ],
             {
                 cwd: repositoryRoot,

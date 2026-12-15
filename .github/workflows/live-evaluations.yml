@@ -61,7 +61,7 @@ jobs:
       # Optional maintainer certificate; failed-case rationale is uploaded only encrypted to it.
       EVAL_DIAGNOSTICS_CERT: ${{ vars.EVAL_DIAGNOSTICS_CERT }}
       EVAL_OUTPUT_DIRECTORY: TestResults/live-evaluations
-      EVAL_RUNNER_DLL: tests/LiveEvaluations/bin/Release/net10.0/LiveEvaluations.dll
+      EVAL_RUNNER_DLL: tests/LiveEvaluations/bin/Release/net11.0/LiveEvaluations.dll
       # The gate requires every case, so the first failure already blocks deployment.
       EVAL_FAIL_FAST: "true"
       FINOPS_PYTHON: /usr/bin/python3
@@ -87,7 +87,7 @@ jobs:
 
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
