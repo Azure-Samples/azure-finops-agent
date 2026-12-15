@@ -25,6 +25,13 @@ var oauthOptions = new MicrosoftOAuthOptions
                    ?? builder.Configuration["Microsoft:TenantId"]
                    ?? "common",
 };
+// Optional GitHub connection: a GitHub App's client ID and secret let each user read GitHub's billing API with
+// their own GitHub account. Without both, the connection is off.
+var gitHubOptions = new GitHubOAuthOptions
+{
+    ClientId = builder.Configuration["GitHub:ClientId"] ?? "",
+    ClientSecret = builder.Configuration["GitHub:ClientSecret"] ?? "",
+};
 var azureOpenAIEndpoint = builder.Configuration["AzureOpenAI:Endpoint"];
 if (string.IsNullOrWhiteSpace(azureOpenAIEndpoint))
     throw new InvalidOperationException(
@@ -83,7 +90,7 @@ builder.Services.AddHttpClient("entra-token", c =>
     c.Timeout = TimeSpan.FromSeconds(30);
     c.DefaultRequestVersion = System.Net.HttpVersion.Version20;
 });
-// GitHub API for the feedback form; a slow GitHub must not hold the form open.
+// GitHub API for the feedback form and the GitHub sign-in; a slow GitHub must not hold either open.
 builder.Services.AddHttpClient(GitHubAppClient.HttpClientName, c => c.Timeout = TimeSpan.FromSeconds(15));
 
 if (!builder.Environment.IsDevelopment())
@@ -130,7 +137,7 @@ AzureFinOps.Dashboard.Infrastructure.HttpHelper.Logger =
 await using var agentFactory = AgentSessionFactory.Create(
     telemetry, app.Services.GetRequiredService<PersistentIdentity>(),
     foundryEndpoint, azureOpenAIDeployment, azureOpenAIReasoningEffort,
-    loggerFactory, azureOpenAITenantId, webSearchEnabled, microsoftLearnEnabled);
+    loggerFactory, azureOpenAITenantId, webSearchEnabled, microsoftLearnEnabled, gitHubOptions.IsConfigured);
 
 // Start the janitor now that the factory exists; tie its lifecycle to the host.
 var janitor = new UserStateJanitor(telemetry, agentFactory, loggerFactory.CreateLogger<UserStateJanitor>());
@@ -425,6 +432,7 @@ var idTokenValidator = app.Services.GetRequiredService<IdTokenValidator>();
 
 app.MapMicrosoftAuthEndpoints(oauthOptions, entraCredentials, idTokenValidator, telemetry, persistentIdentity, logger);
 app.MapAzureSessionEndpoints(tokenStore, telemetry, persistentIdentity, logger);
+app.MapGitHubAuthEndpoints(gitHubOptions, telemetry, logger);
 app.MapChatEndpoints(agentFactory, tokenStore, telemetry, logger);
 app.MapSessionEndpoints(agentFactory, telemetry, jobStore, logger);
 AzureFinOps.Dashboard.Jobs.JobEndpoints.MapJobEndpoints(app, jobStore, jobScheduler, logger);

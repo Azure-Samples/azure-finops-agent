@@ -89,9 +89,10 @@ public static class ChatEndpoints
     /// offer quotaId) and management groups and the signed-in user's own object id. Chat turns and scheduled runs send
     /// the same block once per model context; the date and time come with every message instead (<see cref="TimeContext"/>,
     /// or the scheduled run's own block). The object id lets the model read the user's own Copilot cost and Graph data
-    /// in its first round instead of spending a round on GET /me.
+    /// in its first round instead of spending a round on GET /me. A GitHub connection is independent of Azure, so its
+    /// hint (<see cref="GitHubConnection.ContextHint"/>) joins either block.
     /// </summary>
-    internal static string ConnectionContext(IReadOnlyList<string> connectedApis, string? scopesJson, string? tenantId, string? userObjectId = null)
+    internal static string ConnectionContext(IReadOnlyList<string> connectedApis, string? scopesJson, string? tenantId, string? userObjectId = null, string? gitHub = null)
     {
         var tenantScopeHint = !string.IsNullOrWhiteSpace(scopesJson)
             ? $" Discovered Azure scopes (reuse these; do not list them again): {scopesJson}"
@@ -101,9 +102,10 @@ public static class ChatEndpoints
         var userHint = !string.IsNullOrWhiteSpace(userObjectId)
             ? $" Signed-in user's Entra object id (their userId for their own reads): {userObjectId}."
             : "";
+        var gitHubHint = string.IsNullOrWhiteSpace(gitHub) ? "" : " " + gitHub;
         return connectedApis.Count > 0
-            ? $"[CONTEXT: User IS connected to Azure. Available APIs: {string.Join(", ", connectedApis)}.{tenantScopeHint}{userHint} Proceed with tool calls directly.]"
-            : "[CONTEXT: Azure NOT connected. Answer public questions freely (pricing, regions, service health, concepts, charts via public tools). Only when the question needs their tenant data: call QueryAzure once with GET /subscriptions, which sends nothing without a connection and shows the user a Connect Azure button, then say in one or two sentences what connecting lets you read and offer to analyze a cost or usage export they upload now instead. Do NOT refuse public questions.]";
+            ? $"[CONTEXT: User IS connected to Azure. Available APIs: {string.Join(", ", connectedApis)}.{tenantScopeHint}{userHint}{gitHubHint} Proceed with tool calls directly.]"
+            : $"[CONTEXT: Azure NOT connected. Answer public questions freely (pricing, regions, service health, concepts, charts via public tools). Only when the question needs their tenant data: call QueryAzure once with GET /subscriptions, which sends nothing without a connection and shows the user a Connect Azure button, then say in one or two sentences what connecting lets you read and offer to analyze a cost or usage export they upload now instead. Do NOT refuse public questions.{gitHubHint}]";
     }
 
     /// <summary>
@@ -320,10 +322,13 @@ public static class ChatEndpoints
                 }
             } // end if (entraOid is not null)
 
-            logger.LogInformation("Chat tokens: azure={HasAzure} graph={HasGraph} la={HasLA} storage={HasStorage} copilotcost={HasCopilotCost} copilotchanges={HasCopilotChanges}",
+            // The GitHub connection is independent of Azure: it follows this browser session, connected to Azure or not.
+            var gitHubAccount = GitHubConnection.Apply(ctx.Session, userId, tokens);
+
+            logger.LogInformation("Chat tokens: azure={HasAzure} graph={HasGraph} la={HasLA} storage={HasStorage} copilotcost={HasCopilotCost} copilotchanges={HasCopilotChanges} github={HasGitHub}",
                 tokens.AzureToken is not null, tokens.GraphToken is not null,
                 tokens.LogAnalyticsToken is not null, tokens.StorageToken is not null, tokens.CopilotCostToken is not null,
-                tokens.CopilotChangesToken is not null);
+                tokens.CopilotChangesToken is not null, gitHubAccount is not null);
 
             var connectedApis = ConnectedApis(tokens);
             var cachedAzureScopes = ctx.Session.GetString("azure_scope_context");
@@ -359,7 +364,8 @@ public static class ChatEndpoints
                     ctx.Session.Remove("azure_scope_context");
                 }
             }
-            var connectionContext = ConnectionContext(connectedApis, cachedAzureScopes, azureTenantId, entraOid);
+            var connectionContext = ConnectionContext(connectedApis, cachedAzureScopes, azureTenantId, entraOid,
+                GitHubConnection.ContextHint(gitHubAccount));
 
             // Surface any files the user has dropped into this session so the LLM
             // immediately knows the fileIds it can pass to QueryUploadedFile.

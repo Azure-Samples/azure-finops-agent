@@ -13,6 +13,7 @@ public class UserTokens
     private volatile string? _storageToken;
     private volatile string? _copilotCostToken;
     private volatile string? _copilotChangesToken;
+    private volatile string? _gitHubToken;
 
     // Expiry tracking is stored as Unix-seconds in a long, written/read
     // atomically via Interlocked. The TenantTokenRefresher background service
@@ -24,6 +25,7 @@ public class UserTokens
     private long _storageTokenExpiryUnixSec;
     private long _copilotCostTokenExpiryUnixSec;
     private long _copilotChangesTokenExpiryUnixSec;
+    private long _gitHubTokenExpiryUnixSec;
 
     /// <summary>The user id this token bag belongs to (set by the per-user factory).</summary>
     public long UserId { get; init; }
@@ -48,6 +50,11 @@ public class UserTokens
     /// <summary>Microsoft Graph token requested with the Copilot cost management write scopes; it marks that consent and is
     /// sent only by changes the user approved (ApplyAzureChange). Never hydrated for unattended job runs.</summary>
     public string? CopilotChangesToken { get => _copilotChangesToken; set => _copilotChangesToken = value; }
+
+    /// <summary>The user's own GitHub user access token (api.github.com billing reads), copied from the browser session
+    /// that connected GitHub at each chat request. It is never persisted or refreshed, and the Entra token refresher
+    /// and scheduled job runs never hydrate it.</summary>
+    public string? GitHubToken { get => _gitHubToken; set => _gitHubToken = value; }
 
     /// <summary>Expiry of <see cref="AzureToken"/>, or null if unknown.</summary>
     public DateTimeOffset? AzureTokenExpiry
@@ -89,6 +96,13 @@ public class UserTokens
     {
         get => ReadExpiry(ref _copilotChangesTokenExpiryUnixSec);
         set => WriteExpiry(ref _copilotChangesTokenExpiryUnixSec, value);
+    }
+
+    /// <summary>Expiry of <see cref="GitHubToken"/>, or null when GitHub issued it without one.</summary>
+    public DateTimeOffset? GitHubTokenExpiry
+    {
+        get => ReadExpiry(ref _gitHubTokenExpiryUnixSec);
+        set => WriteExpiry(ref _gitHubTokenExpiryUnixSec, value);
     }
 
     /// <summary>Lock for serializing token refresh operations to prevent double-refresh races.</summary>

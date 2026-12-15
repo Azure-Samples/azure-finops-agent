@@ -447,6 +447,7 @@ public static partial class HttpHelper
             "StorageToken" => ["storage"],
             "CopilotCostToken" => ["copilotcost"],
             "CopilotChangesToken" => ["copilotchanges"],
+            "GitHubToken" => [GitHubConnect],
             "GraphToken" => graphTier switch
             {
                 null => ["licenses", "chargeback"],
@@ -456,13 +457,26 @@ public static partial class HttpHelper
             },
             _ => ["base"]
         };
+        var gitHub = tokenName == "GitHubToken";
         return "HTTP 401 Unauthorized\n" + System.Text.Json.JsonSerializer.Serialize(new
         {
-            error = new { code = "consent_required", resource = tokenName, message = "The required resource token is unavailable. Grant the matching delegated access below; an existing Azure connection need not be disconnected." },
-            authActions = tiers.Select(tier => new { label = ConsentLabels[tier], href = "/auth/microsoft?tier=" + tier }),
-            recovery = "For HTTP 403, check the user's resource RBAC instead; reconnecting does not grant Azure roles. Graph licenses and chargeback are separate use cases."
+            error = new
+            {
+                code = "consent_required",
+                resource = tokenName,
+                message = gitHub
+                    ? "GitHub is not connected in this browser session, so nothing was sent. The user connects their GitHub account with the button below; an existing Azure connection need not be disconnected."
+                    : "The required resource token is unavailable. Grant the matching delegated access below; an existing Azure connection need not be disconnected."
+            },
+            authActions = tiers.Select(tier => new { label = ConsentLabels[tier], href = ConsentHref(tier) }),
+            recovery = gitHub
+                ? "For HTTP 403 or 404 from GitHub, check the GitHub App's installation and the user's GitHub role instead; connecting again grants neither."
+                : "For HTTP 403, check the user's resource RBAC instead; reconnecting does not grant Azure roles. Graph licenses and chargeback are separate use cases."
         });
     }
+
+    /// <summary>The consent key of the GitHub connection, which is a GitHub sign-in of its own rather than an Entra tier.</summary>
+    internal const string GitHubConnect = "github";
 
     private static readonly IReadOnlyDictionary<string, string> ConsentLabels = new Dictionary<string, string>
     {
@@ -472,10 +486,14 @@ public static partial class HttpHelper
         ["licenses"] = "Grant license reporting access",
         ["chargeback"] = "Grant cost allocation access",
         ["copilotcost"] = "Grant Copilot cost access",
-        ["copilotchanges"] = "Grant Copilot cost changes"
+        ["copilotchanges"] = "Grant Copilot cost changes",
+        [GitHubConnect] = "Connect GitHub"
     };
 
     internal static string ConsentLabel(string tier) => ConsentLabels[tier];
+
+    /// <summary>The host's own route that grants a consent key: an Entra tier, or the GitHub sign-in.</summary>
+    internal static string ConsentHref(string tier) => tier == GitHubConnect ? "/auth/github" : "/auth/microsoft?tier=" + tier;
 
     /// <summary>
     /// The allow-listed consent buttons a tool result asks for: a consent_required 401 as the whole result, or as one url's
@@ -505,8 +523,8 @@ public static partial class HttpHelper
             using var document = System.Text.Json.JsonDocument.Parse(json);
             if (document.RootElement.GetProperty("error").GetProperty("code").GetString() != "consent_required") return [];
             return document.RootElement.GetProperty("authActions").EnumerateArray().Select(action => action.GetProperty("href").GetString())
-                .Select(href => ConsentLabels.FirstOrDefault(pair => href == "/auth/microsoft?tier=" + pair.Key))
-                .Where(pair => pair.Key is not null).Select(pair => (object)new { label = pair.Value, href = "/auth/microsoft?tier=" + pair.Key }).ToArray();
+                .Select(href => ConsentLabels.FirstOrDefault(pair => href == ConsentHref(pair.Key)))
+                .Where(pair => pair.Key is not null).Select(pair => (object)new { label = pair.Value, href = ConsentHref(pair.Key) }).ToArray();
         }
         catch (Exception exception) when (exception is System.Text.Json.JsonException or KeyNotFoundException or InvalidOperationException) { return []; }
     }

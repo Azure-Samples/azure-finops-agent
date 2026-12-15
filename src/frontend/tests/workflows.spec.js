@@ -46,6 +46,15 @@ async function arrange(
     }
     return route.fulfill({ json: { connected: false, tenants: [] } });
   });
+  await page.route("**/auth/github/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    return route.fulfill({
+      json:
+        path === "/auth/github/status"
+          ? options.gitHub || { configured: false, connected: false }
+          : { ok: true },
+    });
+  });
   await page.route("**/api/**", async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/chat") {
@@ -2478,6 +2487,60 @@ test("consent actions cannot navigate to tool-supplied external URLs", async ({
   await expect(page.locator('a[href^="https://attacker.invalid"]')).toHaveCount(
     0,
   );
+});
+
+// GitHub is a sign-in of its own: the sidebar offers it where the deployment has one, and a GitHub billing read
+// without a connection offers the same sign-in in the chat.
+test("GitHub is offered in the sidebar and in the chat until it is connected", async ({
+  page,
+}) => {
+  const { errors } = await arrange(
+    page,
+    [
+      {
+        type: "consent_required",
+        actions: [
+          { label: "ignored", href: "/auth/github" },
+          { label: "unsafe", href: "https://attacker.invalid/auth/github" },
+        ],
+      },
+      { type: "delta", content: "Press Connect GitHub, then ask again." },
+    ],
+    { messages: [] },
+    { gitHub: { configured: true, connected: false } },
+  );
+  const row = page.locator(".github-connection");
+  await expect(row.locator(".azure-connect-btn")).toContainText(
+    "Connect GitHub",
+  );
+  await send(page, "What did GitHub Copilot cost by model this month?");
+  await expect(
+    page.getByRole("link", { name: "Connect GitHub" }),
+  ).toHaveAttribute("href", "/auth/github");
+  await expect(page.locator('a[href^="https://attacker.invalid"]')).toHaveCount(
+    0,
+  );
+
+  // Connected: the sidebar names the account instead of offering the sign-in.
+  await page.route("**/auth/github/status", (route) =>
+    route.fulfill({
+      json: {
+        configured: true,
+        connected: true,
+        login: "octocat",
+        organizations: ["contoso"],
+        enterprises: ["contoso-inc"],
+      },
+    }),
+  );
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await expect(row.locator(".azure-status-text")).toHaveText("GitHub: octocat");
+  await expect(row.locator(".azure-status-info")).toHaveAttribute(
+    "title",
+    "Organizations: contoso\nEnterprises: contoso-inc",
+  );
+  await expect(row.locator(".azure-connect-btn")).toHaveCount(0);
+  expect(errors).toEqual([]);
 });
 
 // A reopened conversation lost the consent button its saved answer told the user to press.

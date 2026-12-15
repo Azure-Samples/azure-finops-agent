@@ -80,12 +80,20 @@
     <div v-if="authLoading" class="auth-overlay">
       <div class="auth-overlay-card">
         <div class="auth-overlay-spinner"></div>
-        <p class="auth-overlay-text">Connecting to Azure...</p>
+        <p class="auth-overlay-text">
+          {{
+            authLoading === "github"
+              ? "Connecting to GitHub..."
+              : "Connecting to Azure..."
+          }}
+        </p>
         <p class="auth-overlay-sub">
           {{
-            azureConnected
-              ? "Adding permissions..."
-              : "Authenticating with Microsoft Entra ID..."
+            authLoading === "github"
+              ? "Signing in with GitHub..."
+              : azureConnected
+                ? "Adding permissions..."
+                : "Authenticating with Microsoft Entra ID..."
           }}
         </p>
       </div>
@@ -1350,6 +1358,56 @@
                 title="Disconnect and revoke all Entra ID permissions for this app"
               >
                 Revoke all permissions
+              </button>
+            </div>
+          </div>
+          <!-- GitHub: a sign-in of its own for GitHub's billing API, shown where the deployment offers it. -->
+          <div v-if="gitHubConfigured" class="github-connection">
+            <div
+              v-if="gitHubError && !gitHubConnected"
+              class="tenant-error-banner"
+            >
+              <AppIcon name="error" size="14" />
+              <span>GitHub sign-in did not finish. Try again.</span>
+            </div>
+            <button
+              v-if="!gitHubConnected"
+              class="azure-connect-btn"
+              :disabled="authLoading === 'github'"
+              @click="connectGitHub"
+            >
+              <span
+                v-if="authLoading === 'github'"
+                class="auth-spinner auth-spinner--azure"
+              ></span>
+              <img
+                v-else
+                src="/product-icons/github.svg"
+                alt=""
+                width="16"
+                height="16"
+              />
+              {{ authLoading === "github" ? "Connecting..." : "Connect GitHub" }}
+            </button>
+            <div
+              v-else
+              class="azure-status-info"
+              :title="gitHubScopes || undefined"
+            >
+              <img
+                src="/product-icons/github.svg"
+                alt=""
+                width="16"
+                height="16"
+              />
+              <span class="azure-status-text">GitHub: {{ gitHubLogin }}</span>
+              <button
+                class="azure-disconnect-btn"
+                @click="disconnectGitHub"
+                title="Disconnect GitHub"
+                aria-label="Disconnect GitHub"
+              >
+                <AppIcon name="close" size="14" />
               </button>
             </div>
           </div>
@@ -2727,6 +2785,10 @@ import {
 } from "../lib/authTenant.js";
 import { describeChange } from "../lib/changeSummary.js";
 import { groupChats, withQuestionTitle } from "../lib/chatGroups.js";
+import {
+  allowedConsentActions,
+  consentActionKey,
+} from "../lib/consentActions.js";
 import { mapFeatureNames, resolveCountryName } from "../lib/mapNames.js";
 import { renderMarkdown } from "../lib/markdown.js";
 import { formatAgo, formatUntil } from "../lib/timeFormat.js";
@@ -3521,7 +3583,7 @@ const sessionConsentActions = reactive(new Map());
 // redirect reloads the page and the conversation replays.
 const activeConsentActions = computed(() =>
   (sessionConsentActions.get(currentSessionId.value) || []).filter(
-    (action) => !consentTierGranted(action.href.split("tier=")[1]),
+    (action) => !consentTierGranted(consentActionKey(action.href)),
   ),
 );
 const sessionChanges = reactive(new Map());
@@ -3571,22 +3633,7 @@ function settleChanges(sessionId, approval) {
         : "superseded";
   }
 }
-const consentActionLabels = {
-  base: "Connect Azure",
-  loganalytics: "Grant Log Analytics access",
-  storage: "Grant Storage access",
-  licenses: "Grant license reporting access",
-  chargeback: "Grant cost allocation access",
-  copilotcost: "Grant Copilot cost access",
-  copilotchanges: "Grant Copilot cost changes",
-};
-// Only the host's own consent routes, with its own labels, whatever a tool result or event names.
-function allowedConsentActions(actions) {
-  const requested = new Set((actions || []).map((action) => action?.href));
-  return Object.entries(consentActionLabels)
-    .filter(([tier]) => requested.has(`/auth/microsoft?tier=${tier}`))
-    .map(([tier, label]) => ({ label, href: `/auth/microsoft?tier=${tier}` }));
-}
+// Only the host's own consent routes, with its own labels, become buttons (lib/consentActions.js).
 function consentTierGranted(tier) {
   return {
     base: azureConnected.value,
@@ -3596,6 +3643,7 @@ function consentTierGranted(tier) {
     chargeback: chargebackEnabled.value,
     copilotcost: copilotCostEnabled.value,
     copilotchanges: copilotChangesEnabled.value,
+    github: gitHubConnected.value,
   }[tier] === true;
 }
 // The host asks for consent during a turn only when it has no usable token for that access (consent revoked, or scopes
@@ -3608,6 +3656,7 @@ function markConsentNeeded(tier) {
     chargeback: chargebackEnabled,
     copilotcost: copilotCostEnabled,
     copilotchanges: copilotChangesEnabled,
+    github: gitHubConnected,
   }[tier];
   if (flag) flag.value = false;
 }
@@ -4137,6 +4186,13 @@ const selectedModel = ref("gpt-6.1-terra");
 
 // Auth loading state
 const authLoading = ref(""); // "" | "github" | "azure"
+
+// GitHub connection state: a sign-in of its own, independent of Azure, offered only where the deployment has it.
+const gitHubConfigured = ref(false);
+const gitHubConnected = ref(false);
+const gitHubLogin = ref("");
+const gitHubScopes = ref("");
+const gitHubError = ref(false);
 
 // Azure connection state
 const azureConnected = ref(false);
@@ -5329,8 +5385,12 @@ function switchTenant(tid) {
 // Content-free: which access the user went to grant and from where (the sidebar or a button in the chat), so the
 // effect of the in-chat Connect Azure button on signed-out cost questions can be measured. The tenant is never sent.
 function trackConnectClick(url, source) {
+  const target = new URL(url, window.location.origin);
   window.__trackAppInsightsEvent?.("chat.connect.click", {
-    tier: new URL(url, window.location.origin).searchParams.get("tier") || "base",
+    tier:
+      target.pathname === "/auth/github"
+        ? "github"
+        : target.searchParams.get("tier") || "base",
     source,
     sessionId: currentSessionId.value || "",
   });
@@ -5348,13 +5408,14 @@ function connectAzure() {
 // A tenant typed in the signed-out sidebar also applies to the in-chat Connect Azure button.
 function consentHref(href) {
   if (azureConnected.value || !tenantBoxOpen.value) return href;
-  const tier =
-    new URL(href, window.location.origin).searchParams.get("tier") || "base";
-  return tier === "base" ? withTenantIdentifier(href, tenantId.value) : href;
+  return consentActionKey(href) === "base"
+    ? withTenantIdentifier(href, tenantId.value)
+    : href;
 }
 
 function followConsentAction(href) {
   trackConnectClick(href, "chat");
+  if (consentActionKey(href) === "github") return;
   const tenant = new URL(
     consentHref(href),
     window.location.origin,
@@ -5381,6 +5442,44 @@ function startAuth(provider, url, selectedTenant = "") {
   setTimeout(() => {
     window.location.href = authUrl;
   }, 100);
+}
+
+async function checkGitHubStatus() {
+  try {
+    const r = await fetch("/auth/github/status");
+    if (!r.ok) return;
+    const data = await r.json();
+    gitHubConfigured.value = data.configured === true;
+    gitHubConnected.value = data.connected === true;
+    gitHubLogin.value = gitHubConnected.value ? data.login || "" : "";
+    const reach = [];
+    if (gitHubConnected.value && data.organizations?.length)
+      reach.push("Organizations: " + data.organizations.join(", "));
+    if (gitHubConnected.value && data.enterprises?.length)
+      reach.push("Enterprises: " + data.enterprises.join(", "));
+    gitHubScopes.value = reach.join("\n");
+    if (gitHubConnected.value) gitHubError.value = false;
+  } catch {}
+}
+
+function connectGitHub() {
+  if (authLoading.value) return;
+  trackConnectClick("/auth/github", "sidebar");
+  authLoading.value = "github";
+  sessionStorage.setItem("authLoading", "github");
+  setTimeout(() => {
+    window.location.href = "/auth/github";
+  }, 100);
+}
+
+async function disconnectGitHub() {
+  try {
+    const r = await fetch("/auth/github/disconnect", { method: "POST" });
+    if (!r.ok) return;
+    gitHubConnected.value = false;
+    gitHubLogin.value = "";
+    gitHubScopes.value = "";
+  } catch {}
 }
 
 async function disconnectAzure() {
@@ -5508,6 +5607,7 @@ watch(
       // User just logged in — fetch models and Azure status
       fetchModels();
       checkAzureStatus();
+      checkGitHubStatus();
       warmUpSession();
     } else if (!newUser && oldUser) {
       // User logged out — clear all UI state
@@ -5518,6 +5618,9 @@ watch(
       azureSubscriptions.value = [];
       azureManagementGroups.value = [];
       azureApis.value = [];
+      gitHubConnected.value = false;
+      gitHubLogin.value = "";
+      gitHubScopes.value = "";
       input.value = "";
       abortClientStreams("discard");
     }
@@ -5684,6 +5787,10 @@ onMounted(async () => {
     tenantBoxOpen.value = true;
     window.history.replaceState({}, "", window.location.pathname);
   }
+  if (params.get("github_error")) {
+    gitHubError.value = true;
+    window.history.replaceState({}, "", window.location.pathname);
+  }
   // Handle admin consent success — chain through each tier silently to populate
   // session tokens. Each redirect is silent because admin pre-approved everything.
   const adminConsentOk = params.get("admin_consent");
@@ -5711,7 +5818,7 @@ onMounted(async () => {
   // Fetch available models and Azure status in parallel
   if (props.user) {
     warmUpSession();
-    await Promise.all([fetchModels(), checkAzureStatus()]);
+    await Promise.all([fetchModels(), checkAzureStatus(), checkGitHubStatus()]);
   }
   // Clear auth loading overlay now that status is resolved
   if (pendingAuth) {
@@ -9007,7 +9114,7 @@ async function send() {
             const actions = allowedConsentActions(data.actions);
             sessionConsentActions.set(streamingId, actions);
             for (const action of actions)
-              markConsentNeeded(action.href.split("tier=")[1]);
+              markConsentNeeded(consentActionKey(action.href));
             break;
           }
 
@@ -10220,6 +10327,9 @@ async function send() {
 }
 .azure-disconnect-btn:hover {
   color: var(--danger);
+}
+.github-connection img {
+  flex-shrink: 0;
 }
 /* Footer rows share one icon treatment: 16px, muted, before the label. */
 .addons-heading > .app-icon:first-child {

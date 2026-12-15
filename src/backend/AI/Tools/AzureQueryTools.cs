@@ -24,12 +24,12 @@ namespace AzureFinOps.Dashboard.AI.Tools;
 /// Security model: DELETE is blocked everywhere. ARM POST is restricted to known read-only
 /// query/report/calculation/diagnostic endpoints; ARM PUT/PATCH and the documented Microsoft 365 Copilot cost management
 /// POST/PATCH operations run only through ApplyAzureChange, which Agent Framework holds until the user approves it in the
-/// UI. Storage, Retail Prices and public pages are GET-only. Beyond that the user's Entra RBAC and delegated consent are
-/// the security boundary.
+/// UI. Storage, Retail Prices, GitHub billing and public pages are GET-only. Beyond that the user's Entra RBAC and
+/// delegated consent, and for GitHub the user's own GitHub roles, are the security boundary.
 /// </summary>
-public sealed partial class AzureQueryTools(UserTokens tokens)
+public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnection = false)
 {
-    internal enum Service { Arm, Graph, LogAnalytics, Storage, RetailPrices, PublicWeb }
+    internal enum Service { Arm, Graph, LogAnalytics, Storage, RetailPrices, GitHub, PublicWeb }
 
     private const string ArmHost = "management.azure.com";
     private const string RetailBase = "https://prices.azure.com/api/retail/prices";
@@ -392,6 +392,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens)
             Service.LogAnalytics => await LogAnalyticsAsync(uri, httpMethod!, body, timestamp, activity, cancellationToken),
             Service.Storage => await StorageAsync(uri, httpMethod!, timestamp, activity, cancellationToken),
             Service.RetailPrices => await RetailAsync(uri, httpMethod!, maxPages, timestamp, activity, cancellationToken),
+            Service.GitHub => await GitHubAsync(uri, httpMethod!, timestamp, activity, cancellationToken),
             _ => await PublicAsync(uri, httpMethod!, timestamp, cancellationToken),
         };
     }
@@ -409,19 +410,27 @@ public sealed partial class AzureQueryTools(UserTokens tokens)
             && uri.UserInfo.Length == 0 && uri.IsDefaultPort && uri.IdnHost.Length > 0 ? uri : null;
     }
 
-    // Credentials are chosen from the exact host only; any other host is a public, credential-free GET.
+    // Credentials are chosen from the exact host only; any other host is a public, credential-free GET. On api.github.com
+    // only GitHub's billing reads (and the listing of where the connection reaches) carry the user's GitHub token; every
+    // other path there, such as the public Azure REST API specifications, stays credential-free.
     internal static Service Classify(Uri uri) => uri.IdnHost.ToLowerInvariant() switch
     {
         ArmHost => Service.Arm,
         "graph.microsoft.com" => Service.Graph,
         "api.loganalytics.io" or "api.loganalytics.azure.com" or "api.applicationinsights.io" => Service.LogAnalytics,
         "prices.azure.com" => Service.RetailPrices,
+        "api.github.com" when GitHubBillingPath().IsMatch(uri.AbsolutePath) => Service.GitHub,
         var host when StorageHost().IsMatch(host) => Service.Storage,
         _ => Service.PublicWeb,
     };
 
     [GeneratedRegex(@"^[a-z0-9]{3,24}\.blob\.core\.windows\.net$", RegexOptions.CultureInvariant)]
     private static partial Regex StorageHost();
+
+    // GitHub's billing API (usage reports, budgets, cost centers) of one enterprise, organization or user, plus the
+    // installations the connected user can reach. Names and segments are plain, so an encoded or dotted path never matches.
+    [GeneratedRegex(@"^/(?:(?:enterprises|organizations|users)/[A-Za-z0-9][A-Za-z0-9_-]*/settings/billing(?:/[A-Za-z0-9_-]+)+|user/installations)/?$", RegexOptions.CultureInvariant)]
+    private static partial Regex GitHubBillingPath();
 
     private async Task<string> ArmAsync(Uri uri, HttpMethod method, string? body, int maxPages, bool timestamp,
         Activity? activity, CancellationToken cancellationToken)
@@ -809,6 +818,60 @@ public sealed partial class AzureQueryTools(UserTokens tokens)
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, cancellation);
         return await PublicWebReader.FetchPageAsync(PublicWebReader.Http, PublicWebReader.Canonicalize(uri), linked.Token, timestamp);
     }
+
+    /// <summary>
+    /// One read of GitHub's billing API with the user's own GitHub user access token: GET only, so the user's GitHub
+    /// roles and the read-only permissions of the deployment's GitHub App are the boundary. Nothing is sent without a
+    /// connection: the result then carries the host's Connect GitHub button, or says why there is none to offer.
+    /// </summary>
+    private async Task<string> GitHubAsync(Uri uri, HttpMethod method, bool timestamp, Activity? activity, CancellationToken cancellationToken)
+    {
+        activity?.SetTag("github.path", uri.AbsolutePath);
+        if (method != HttpMethod.Get)
+            return "HTTP 405 MethodNotAllowed\nGitHub's billing API is read-only here: GET only. No request was sent.";
+        if (!gitHubConnection)
+        {
+            activity?.SetTag("github.result", "not_configured");
+            return "HTTP 403 Forbidden\nThis deployment has no GitHub connection, so GitHub's billing API cannot be read here: its operator has not set up a GitHub App for it (GitHub:ClientId and GitHub:ClientSecret, see the README). GitHub charges that an Azure subscription pays for are in Azure Cost Management under service GitHub. No request was sent.";
+        }
+        if (InScheduledRun())
+        {
+            activity?.SetTag("github.result", "scheduled_run");
+            return "HTTP 403 Forbidden\nA scheduled run cannot read GitHub's billing API: a GitHub connection lives only in the browser session that made it. GitHub charges that an Azure subscription pays for are in Azure Cost Management under service GitHub. No request was sent.";
+        }
+        var token = tokens.GitHubToken;
+        if (string.IsNullOrEmpty(token) || tokens.GitHubTokenExpiry <= DateTimeOffset.UtcNow)
+            return HttpHelper.TokenMissing("GitHubToken", activity, "github");
+        return WithGitHubAccessNote(await HttpHelper.SendWithRetryAsync(uri.AbsoluteUri, token, activity, "github", HttpMethod.Get,
+            includeTimestamp: timestamp, extraHeaders: GitHubHeaders(), cancellationToken: cancellationToken));
+    }
+
+    private static bool InScheduledRun() =>
+        ToolExecutionContext.Current?.SessionId is { } sessionId
+        && TurnExecution.Active.TryGetValue(sessionId, out var turn) && turn.IsScheduled;
+
+    internal static Dictionary<string, string> GitHubHeaders() => new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["Accept"] = GitHubConnection.MediaType,
+        ["X-GitHub-Api-Version"] = GitHubConnection.ApiVersion,
+    };
+
+    // GitHub answers a billing read it refuses with 403 or 404 and no reason (a missing app installation, permission or
+    // role and a wrong name all look alike) and a revoked connection with 401, so the note says what to check. The
+    // permissions and roles are those of https://docs.github.com/rest/billing/usage.
+    internal static readonly IReadOnlyDictionary<string, string> GitHubAccessNote = new Dictionary<string, string>
+    {
+        ["meaning"] = "GitHub refused this read, so what it holds is unknown, not zero. GitHub answers 403 or 404 without a reason when the connected account may not read this billing data or the name is wrong, and 401 when the connection was revoked.",
+        ["check"] = "The name is the enterprise slug, organization or user name as GitHub writes it (GET https://api.github.com/user/installations lists the organizations and enterprises this connection reaches). This deployment's GitHub App is installed there with its billing permission: Administration (read) for an organization, Enterprise billing (read) for an enterprise, Plan (read) for the user's own account. The connected GitHub user is an owner or billing manager of that enterprise or an owner of that organization. An organization that enforces SAML single sign-on also needs an active SAML session: the user signs in to it on github.com, then disconnects and connects GitHub again.",
+        ["howToGet"] = "An owner of the organization or enterprise installs the GitHub App and assigns the role; connecting GitHub again grants neither. After a 401, the user disconnects GitHub in the sidebar and connects it again.",
+        ["source"] = "https://docs.github.com/rest/billing/usage",
+    };
+
+    internal static string WithGitHubAccessNote(string response) =>
+        (response.StartsWith("HTTP 401", StringComparison.Ordinal) || response.StartsWith("HTTP 403", StringComparison.Ordinal)
+            || response.StartsWith("HTTP 404", StringComparison.Ordinal))
+        && !response.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
+            ? AnnotateRoot(response, "_access", GitHubAccessNote) : response;
 
     /// <summary>
     /// Follows same-origin nextLink/@odata.nextLink pages of a successful GET, merging their value arrays.

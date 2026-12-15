@@ -112,7 +112,23 @@ public sealed class AgentSessionFactory : IAsyncDisposable
         - A web search only finds pages: the pages it opens and its result snippets are not shown to the user, so they are not evidence the user can check, and they can be partial. Read each page whose facts the answer uses with QueryAzure GET in the next round (the one to three pages that answer the question, sent together and cropped with query to the passages the question needs; the one leaderboard page for benchmarks, as above; a Microsoft Learn page with microsoft_docs_fetch), take every fact from those reads, and leave out, or name as unconfirmed, anything they do not state. Cite only pages read this turn, each with its publication or update date when the page shows one, and keep them separate from tenant evidence. Write each source as a Markdown link [title](url) in the answer text itself, because citation markers are removed before the user sees the answer, and link each source once rather than repeating it as a second parenthesized domain link.
         """;
 
-    internal static string Instructions(bool webSearch) => webSearch ? SystemPrompt + WebSearchGuidance : SystemPrompt;
+    internal static string Instructions(bool webSearch, bool gitHub = false) =>
+        SystemPrompt + (gitHub ? GitHubGuidance : "") + (webSearch ? WebSearchGuidance : "");
+
+    /// <summary>
+    /// What the agent needs to read GitHub's billing API (https://docs.github.com/rest/billing): part of the instructions
+    /// only where the deployment has a GitHub connection configured, so other deployments, and the live evaluations,
+    /// keep the instructions they had.
+    /// </summary>
+    internal const string GitHubGuidance = """
+
+        ## GitHub billing
+        - GitHub's own billing API is read with QueryAzure GET through the user's GitHub connection (reference: https://docs.github.com/rest/billing/usage): https://api.github.com/enterprises/{enterprise}/settings/billing/{report}, https://api.github.com/organizations/{org}/settings/billing/{report} or https://api.github.com/users/{username}/settings/billing/{report}. The connection context names the connected GitHub account and the organizations and enterprises its GitHub App is installed on: use those names without asking, and read every one the question covers as url lines of one call. GET https://api.github.com/user/installations?per_page=100 with query installations.Select(i => new { i.target_type, i.account.login, i.account.slug }) lists them again (an enterprise is named by its slug). When the context names no GitHub connection and the question needs GitHub's own usage, make that installations GET once: it sends nothing and shows the user a Connect GitHub button, which the answer names. A scheduled run cannot read GitHub, and its result says so.
+        - Reports, each a usageItems list: usage/summary (every paid product, per product and sku: unitType, pricePerUnit, grossQuantity, grossAmount, discountQuantity, discountAmount, netQuantity, netAmount); ai_credit/usage (GitHub Copilot's AI credits per product, sku and model, with the same amounts and the model's tokenInput, tokenOutput, tokenCacheRead, tokenCacheWrite, tokenImageInput and tokenImageOutput, which GitHub counts for usage from 1 December 2026); premium_request/usage (Copilot premium requests per product, sku and model); usage (one row per day, product, sku, organization and repository: date, quantity, unitType, pricePerUnit, grossAmount, discountAmount, netAmount, organizationName, repositoryName). Send year and month with every request, and day for one day, because the reports' default periods differ; days are UTC days and the reports reach back 24 months. Several months, organizations or filter values are url lines of one call with combine. Filters: an enterprise's ai_credit and premium_request reports take organization, user, model, product and cost_center_id; its summary takes organization, repository (owner/name), product, sku and cost_center_id; its usage takes only cost_center_id and without it returns the usage that has no cost center. An organization's take user, model and product, or repository, product and sku. No report lists users: user filters one named user, so usage per user needs the user names from the user. Product, sku and model values are GitHub's own names: read them from a returned report instead of guessing a filter value.
+        - Amounts are US dollars. netAmount is what GitHub bills: grossAmount minus discountAmount, the part that included usage and discounts cover. GitHub AI credits are GitHub Copilot's usage unit and have nothing to do with Microsoft 365 Copilot Credits: never add or compare the two. budgets?per_page=100 lists the spending limits (budget_amount in US dollars, budget_scope, budget_product_skus, prevent_further_usage), and an enterprise's cost-centers its cost centers.
+        - GitHub use that an Azure subscription pays for is also in Azure Cost Management as service GitHub. That is the same money: never add GitHub's own amounts to a total that holds that service, and never add its US dollars to another currency. A total across products keeps the Cost Management figure; GitHub's reports break it down by sku, model, organization, repository or cost center and show what the included usage covered, each figure with its source and period.
+        - These reads are the user's own: an enterprise's reports need an enterprise owner or billing manager, an organization's an organization owner, and the GitHub App installed there. GitHub answers 403 or 404 otherwise, which is unknown, never zero; the result's _access note says what to check. QueryAzure only reads GitHub: it changes no budget, cost center or license.
+        """;
 
     /// <summary>
     /// Hosted tool calls (web searches, page opens and finds) one model response may make, sent as the Responses API's
@@ -123,10 +139,10 @@ public sealed class AgentSessionFactory : IAsyncDisposable
     /// </summary>
     internal const int WebSearchCallsPerResponse = 1;
 
-    internal static ChatOptions AgentChatOptions(string deployment, string? reasoningEffort, bool webSearch) => new()
+    internal static ChatOptions AgentChatOptions(string deployment, string? reasoningEffort, bool webSearch, bool gitHub = false) => new()
     {
         ModelId = deployment,
-        Instructions = Instructions(webSearch),
+        Instructions = Instructions(webSearch, gitHub),
         Reasoning = reasoningEffort is null ? null : new ReasoningOptions
         {
             Effort = ParseEffort(reasoningEffort),
@@ -145,6 +161,7 @@ public sealed class AgentSessionFactory : IAsyncDisposable
     private readonly PersistentIdentity _identity;
     private readonly string _deployment;
     private readonly bool _reasoning;
+    private readonly bool _gitHubConnection;
     private readonly List<AITool> _sharedTools;
     private readonly MicrosoftLearnMcp? _learn;
     private readonly ChatClientAgent _titleAgent;
@@ -182,6 +199,7 @@ public sealed class AgentSessionFactory : IAsyncDisposable
         string deployment,
         string? reasoningEffort,
         bool webSearch,
+        bool gitHubConnection,
         List<AITool> sharedTools,
         MicrosoftLearnMcp? learn,
         ILoggerFactory loggerFactory)
@@ -191,13 +209,14 @@ public sealed class AgentSessionFactory : IAsyncDisposable
         ResponsesStore = responsesStore;
         _deployment = deployment;
         _reasoning = reasoningEffort is not null;
+        _gitHubConnection = gitHubConnection;
         _sharedTools = sharedTools;
         _learn = learn;
         _logger = loggerFactory.CreateLogger("AzureFinOps.AI");
         Agent = new ChatClientAgent(new ModelStreamRetryChatClient(responses, _logger), new ChatClientAgentOptions
             {
                 Name = "azure-finops-agent",
-                ChatOptions = AgentChatOptions(deployment, reasoningEffort, webSearch),
+                ChatOptions = AgentChatOptions(deployment, reasoningEffort, webSearch, gitHubConnection),
                 AllowConcurrentInvocation = true,
             }, loggerFactory, null)
             .AsBuilder()
@@ -294,8 +313,9 @@ public sealed class AgentSessionFactory : IAsyncDisposable
         ILoggerFactory loggerFactory,
         string? tenantId = null,
         bool webSearch = DefaultWebSearch,
-        bool microsoftLearn = true) =>
-        Create(null, telemetry, identity, foundryEndpoint, deployment, reasoningEffort, loggerFactory, tenantId, webSearch, microsoftLearn);
+        bool microsoftLearn = true,
+        bool gitHubConnection = false) =>
+        Create(null, telemetry, identity, foundryEndpoint, deployment, reasoningEffort, loggerFactory, tenantId, webSearch, microsoftLearn, gitHubConnection);
 
     internal static AgentSessionFactory Create(
         TokenCredential? credential,
@@ -307,7 +327,8 @@ public sealed class AgentSessionFactory : IAsyncDisposable
         ILoggerFactory loggerFactory,
         string? tenantId = null,
         bool webSearch = DefaultWebSearch,
-        bool microsoftLearn = false)
+        bool microsoftLearn = false,
+        bool gitHubConnection = false)
     {
         // Managed identity in Azure; Azure CLI or environment credentials locally.
         credential ??= IsRunningInAzure()
@@ -330,10 +351,10 @@ public sealed class AgentSessionFactory : IAsyncDisposable
         // wire. The SDK retries a request whose response never started; ModelStreamRetryChatClient resends one whose
         // stream stopped before it answered. A 10-minute timeout used to hold such a turn for 10 minutes.
         var factory = new AgentSessionFactory(telemetry, identity, ResponsesChatClient(foundryEndpoint, credential, deployment),
-            ResponsesStoreOf(foundryEndpoint), deployment, effort, webSearch, sharedTools,
+            ResponsesStoreOf(foundryEndpoint), deployment, effort, webSearch, gitHubConnection, sharedTools,
             microsoftLearn ? new MicrosoftLearnMcp(loggerFactory) : null, loggerFactory);
-        factory._logger.LogInformation("Agent runtime ready; deployment={Deployment} effort={Effort} webSearch={WebSearch} microsoftLearn={MicrosoftLearn}",
-            deployment, effort ?? "<model default>", webSearch, microsoftLearn);
+        factory._logger.LogInformation("Agent runtime ready; deployment={Deployment} effort={Effort} webSearch={WebSearch} microsoftLearn={MicrosoftLearn} gitHubConnection={GitHubConnection}",
+            deployment, effort ?? "<model default>", webSearch, microsoftLearn, gitHubConnection);
         return factory;
 
         static bool IsRunningInAzure() =>
@@ -351,7 +372,7 @@ public sealed class AgentSessionFactory : IAsyncDisposable
         tools.AddRange(new Jobs.JobOutcomeTools(userId).Create());
         tools.AddRange(new ReportTools(userId).Create());
         tools.AddRange(new ScoreTools(tokens).Create());
-        tools.AddRange(new AzureQueryTools(tokens).Create());
+        tools.AddRange(new AzureQueryTools(tokens, _gitHubConnection).Create());
         tools.AddRange(new SavingsLedgerTools(tokens).Create());
         tools.AddRange(new UploadedFileTools(tokens).Create());
         tools.AddRange(new FaqTools(tokens).Create());
