@@ -1,19 +1,65 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using AzureFinOps.Dashboard.AI.Runtime;
+using AzureFinOps.Dashboard.Infrastructure;
 
 namespace AzureFinOps.Dashboard.AI.Tools;
 
 /// <summary>Reads success, freshness and coverage from a tool result's own text, so outcomes and scheduled-run
 /// validation rely on what the source returned rather than on what the model claims.</summary>
-internal static class EvidenceInspector
+internal static partial class EvidenceInspector
 {
     internal static readonly HashSet<string> EvidenceTools = ["QueryAzure", "QueryUploadedFile"];
+
+    [GeneratedRegex(@"^(?:Error: all (?<failed>\d+) requests failed\.|PARTIAL RESULT: (?<failed>\d+) of \d+ requests failed;[^\n]*?) (?<absent>\d+) of them (?:is a 404|are 404s) that say", RegexOptions.CultureInvariant)]
+    private static partial Regex AbsenceBanner();
+
+    [GeneratedRegex(@"^PARTIAL RESULT: (?<failed>\d+) of (?<total>\d+) requests failed;", RegexOptions.CultureInvariant)]
+    private static partial Regex PartialBanner();
+
+    internal static bool ShowsAbsence(string tool, string text)
+    {
+        if (tool != "QueryAzure") return false;
+        if (AzureQueryTools.IsAbsent(text)) return true;
+        var banner = AbsenceBanner().Match(text);
+        return banner.Success && banner.Groups["failed"].Value == banner.Groups["absent"].Value;
+    }
+
+    // A successful SDK invocation can still return a refusal, partial data or an asynchronous acknowledgement.
+    internal static ToolCoverage Classify(string tool, bool executed, string result, bool retried = false)
+    {
+        var text = result.TrimStart();
+        if (text.StartsWith("HTTP 429 ", StringComparison.Ordinal)) return new("throttled");
+        if (text.Contains("\"consent_required\"", StringComparison.Ordinal) && HttpHelper.ConsentActions(text).Length > 0
+            && !text.StartsWith("PARTIAL RESULT:", StringComparison.Ordinal)) return new("access_required");
+        if (!executed) return new("failed");
+        var absent = ShowsAbsence(tool, text);
+        var (success, fresh, partial) = Inspect(absent ? text[(text.IndexOf('\n') + 1)..] : text);
+        if (absent && !partial && fresh) return new("absent");
+        if (!success && !absent) return new("failed", fresh, partial);
+        if (text.StartsWith("HTTP 202 ", StringComparison.Ordinal)
+            || tool == "ApplyAzureChange" && text.StartsWith("HTTP 201 ", StringComparison.Ordinal)) return new("pending", fresh, true);
+        if (partial)
+        {
+            var banner = PartialBanner().Match(text);
+            if (int.TryParse(banner.Groups["total"].Value, out var total) && int.TryParse(banner.Groups["failed"].Value, out var failed))
+            {
+                int.TryParse(AbsenceBanner().Match(text).Groups["absent"].Value, out var known);
+                if (failed > known && failed <= total) return new("partial", fresh, true, failed - known, total);
+            }
+            return new("partial", fresh, true);
+        }
+        if (!fresh) return new(text.Contains("cached", StringComparison.Ordinal) ? "cached" : "not_fresh", false);
+        return new(retried ? "recovered" : "complete");
+    }
 
     internal static (bool Success, bool Fresh, bool Partial) Inspect(string text)
     {
         var success = !string.IsNullOrWhiteSpace(text) && !text.StartsWith("Error", StringComparison.OrdinalIgnoreCase)
             && !text.StartsWith("HTTP 4", StringComparison.Ordinal) && !text.StartsWith("HTTP 5", StringComparison.Ordinal);
         var fresh = !text.Contains("stale_during_cooldown", StringComparison.Ordinal);
-        var partial = text.Contains("PARTIAL RESULT", StringComparison.Ordinal) || text.Contains("\"complete\":false", StringComparison.Ordinal);
+        var partial = text.Contains("PARTIAL RESULT", StringComparison.Ordinal) || text.Contains("\"complete\":false", StringComparison.Ordinal)
+            || text.Contains("Output omitted to keep the combined result small", StringComparison.Ordinal);
 
         void Visit(JsonElement element)
         {

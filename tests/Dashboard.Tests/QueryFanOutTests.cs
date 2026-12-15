@@ -70,6 +70,20 @@ public class QueryFanOutTests
         Assert.False(EvidenceInspector.Inspect(failed).Success);
     }
 
+    [Fact]
+    public async Task InvalidSharedCostPeriodStopsBeforeAnyScopeIsSent()
+    {
+        const string path = "/providers/Microsoft.CostManagement/query";
+        var urls = string.Join('\n', Enumerable.Range(1, 18).Select(i => $"/subscriptions/s{i}{path}"));
+        var (send, probe) = Create();
+        const string period = """{"timeframe":"Custom","timePeriod":{"from":"2025-01-01T00:00:00Z","to":"2026-01-31T23:59:59Z"}}""";
+        var result = await FanOut(urls, send, "POST", period, combine: "responses.Count()");
+        Assert.Contains("at most one year", result);
+        Assert.Empty(probe.Calls);
+        Assert.Null(AzureQueryTools.ValidateCostQueryBody(path, period.Replace("2026-01-31", "2025-12-31")));
+        Assert.Null(AzureQueryTools.ValidateCostQueryBody("/providers/Microsoft.CostManagement/forecast", period));
+    }
+
     // Four storage accounts without a lifecycle policy were reported as "unconfirmed" instead of "none".
     [Fact]
     public async Task A404ThatSaysTheItemDoesNotExistIsNamedAsAbsent()

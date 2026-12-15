@@ -8,6 +8,13 @@ namespace AzureFinOps.Dashboard.AI.Tools;
 public sealed class ScoreTools
 {
     private const int MaxHistoryEntries = 100;
+    private static readonly Dictionary<string, string[]> Dimensions = new(StringComparer.Ordinal)
+    {
+        ["crawl"] = ["budgets", "tagging", "exports", "alerts", "policy", "waste", "visibility"],
+        ["walk"] = ["commitments", "rightsizing", "devtest", "tagpolicy", "ahub", "storageopt"],
+        ["run"] = ["execreporting", "chargeback", "uniteconomics", "anomaly", "allocation", "aicost"],
+        ["playbook"] = ["budgets", "alerts", "anomaly", "egress", "reservations", "tagging"],
+    };
     private static readonly string AgentHome =
         Environment.GetEnvironmentVariable("AGENT_HOME") ?? Environment.GetEnvironmentVariable("COPILOT_HOME")
         ?? Path.Combine(Path.GetTempPath(), "azure-finops-agent");
@@ -63,19 +70,28 @@ RUN — Scale & Accountability (id slug — label — what to check):
   5. allocation — 'Cost allocation & MG governance' — management-group hierarchy depth, policy at MG scope, subscription-to-team mapping, Cost Mgmt cost-allocation rules.
   6. aicost — 'AI / GPU & emerging cost' — Azure OpenAI/Foundry spend, GPU VM/AKS spend, PTU vs PAYG mix; flag uncommitted GPU/AI spend. Carbon optional.
 
-Return scores array: id=slug, label=exact name above, status=observed|unknown|notApplicable, evidenceCoverage=complete|partial|none, score=0-5 for observed or null otherwise, detail=at most 20 words of decisive evidence (counts, %, amounts) or the specific reason evidence is unavailable.")]
+PLAYBOOK — budgets (subscription coverage), alerts (actual and forecast thresholds), anomaly (anomaly alerts), egress (bandwidth share of total cost), reservations (utilization), tagging (cost grouped by application or team).
+
+Return every dimension exactly once: id=slug, label=exact name above, status=observed|unknown|notApplicable, evidenceCoverage=complete|partial|none, score=0-5 for observed or null otherwise, detail=at most 20 words of decisive evidence (counts, %, amounts) or the specific reason evidence is unavailable.")]
     private string ReportMaturityScore(
         [Description("Level: 'crawl', 'walk', 'run', or 'playbook'")] string level,
         [Description(@"Native JSON array (not an escaped string) of all requested level dimensions with concise filtered evidence (each detail at most 20 words), not raw resource lists. Example: [{""id"":""tagging"",""label"":""Tagging"",""status"":""observed"",""evidenceCoverage"":""complete"",""score"":3,""detail"":""45% of resources tagged""}]. Partial/no evidence uses status=unknown, score=null and a reason; never score a partial check as observed.")] JsonElement? scores = null)
     {
-        if (level is not ("crawl" or "walk" or "run" or "playbook")) return "Error: invalid maturity level.";
-        var normalized = NormalizeScores(ModelJson.Text(scores));
-        if (normalized is null) return "Error: scores require id, label, detail, status, evidenceCoverage and an observed 0-5 score only for complete evidence, or null for unknown/notApplicable.";
-        SaveScore(level, normalized);
+        if (!Dimensions.TryGetValue(level, out var required)) return "Error: invalid maturity level.";
+        var normalized = NormalizeScores(ModelJson.Text(scores), required);
+        if (normalized is null)
+            return $"Error: unfinished {level} assessment. Submit exactly these IDs once each: {string.Join(", ", required)}. Include label, detail, status, evidenceCoverage and an observed 0-5 score only for complete evidence, or null for unknown/notApplicable. No score was saved.";
+        var reported = Infrastructure.ToolExecutionContext.Current?.ReportedLevels;
+        if (reported?.TryAdd(level, 0) == false) return $"Error: the {level} score was already submitted this turn.";
+        if (!SaveScore(level, normalized))
+        {
+            reported?.TryRemove(level, out _);
+            return "Error: the score could not be saved. The assessment is unfinished.";
+        }
         return $"__MATURITY_SCORE__:{level}:{normalized}";
     }
 
-    internal static string? NormalizeScores(string scores)
+    internal static string? NormalizeScores(string scores, string[]? required = null)
     {
         try
         {
@@ -99,22 +115,17 @@ Return scores array: id=slug, label=exact name above, status=observed|unknown|no
                     if (!item.GetProperty("score").TryGetInt32(out var value) || value is < 0 or > 5) return null;
                     score = value;
                 }
-                else if (status == "unknown")
-                {
-                    if (evidenceCoverage == "complete") return null;
-                }
-                else if (status is not "notApplicable") return null;
+                else if (status is not ("unknown" or "notApplicable") || status == "unknown" && evidenceCoverage == "complete"
+                    || item.TryGetProperty("score", out var unscored) && unscored.ValueKind != JsonValueKind.Null) return null;
                 normalized.Add(new { id, label, score, detail, status, evidenceCoverage });
             }
+            if (required is not null && !identifiers.SetEquals(required)) return null;
             return JsonSerializer.Serialize(normalized);
         }
         catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException) { return null; }
     }
 
-    /// <summary>Persists a score produced by a consolidated evidence tool.
-    /// Keeps the on-disk format identical to <see cref="ReportMaturityScore"/>
-    /// without requiring another LLM/tool round trip.</summary>
-    internal void SaveScore(string level, string scores)
+    private bool SaveScore(string level, string scores)
     {
         try
         {
@@ -134,8 +145,13 @@ Return scores array: id=slug, label=exact name above, status=observed|unknown|no
                 Directory.CreateDirectory(Path.GetDirectoryName(ScoreFile)!);
                 File.WriteAllText(ScoreFile, JsonSerializer.Serialize(history));
             }
+            return true;
         }
-        catch { /* non-critical — don't break scoring if persistence fails */ }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Infrastructure.HttpHelper.Logger?.LogError("Maturity score persistence failed: {ErrorType}", error.GetType().Name);
+            return false;
+        }
     }
 
     [Description(@"Retrieve the owner's stored maturity history for trends. Pass the requested level filter instead of loading all levels; omit only for an explicit cross-level overview. The host filters at most 100 retained assessments, not live Azure resources. Reuse one response for the comparison rather than fetching per date. No date-range or arbitrary row-limit parameter is supported, and retained history is not an unlimited audit trail.")]

@@ -55,7 +55,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         - DELETE is blocked. ARM POST is limited to read-only endpoints: Cost Management query/forecast/report generation/pricesheet download, Resource Graph, reservation and savings-plan price calculation, PolicyInsights policy-state summarize/queryResults and policy-event queryResults, management-group entities, carbon reports, Spot placement scores and Network Watcher connectivityCheck from an existing VM (body {source:{resourceId:<VM id>},destination:{address,port}}). Action POSTs such as start, restart, deallocate, power off or return are blocked. QueryAzure never sends PUT or PATCH, nor any change to Copilot cost management: propose an ARM or Copilot cost management change with ApplyAzureChange, which runs only after the user approves it in the UI; never claim a change was applied before its result says so. A 201 or 202 result is accepted, not complete: poll its Azure-AsyncOperation or Location URL with GET, after any Retry-After, until a terminal status. Microsoft Graph is read with GET here (POST only for the read-only getByIds, getMemberGroups, getMemberObjects, checkMemberGroups and checkMemberObjects lookups, never $batch).
         - Cost Management, Consumption and PolicyInsights paths need a scope prefix (/subscriptions/{id}, a resource group, a management group or a billing account). Resource Graph bodies list the requested scope in an explicit subscriptions or managementGroups array, and Resource Graph KQL rejects kind, type and count as assigned column names in project, extend or summarize (write resourceKind='x' or n=count()). A type filter that names no real resource type returns zero rows, not an error, so zero rows show absence only for a type name copied from returned data or a provider listing; to find which types exist, summarize count() by type over the scope first.
         - Send requests of the same kind (one per region, subscription or scope) as several url lines in one call: GETs, or POSTs sharing one body; the host applies the same query to each, or combine once to all of them, runs at most 4 at a time and shows a schema shared by several large responses once. Make other independent calls in parallel in one response instead of one after another. Cost Management /query and /forecast are tenant-throttled: the host runs them one at a time, and when the service throttles one it waits out each cooldown the service names and retries, for up to five minutes, while the user sees the countdown. After a returned 429, make no further Cost Management calls this turn and report the retry deadline.
-        - Paginated GET results (nextLink, @odata.nextLink, NextPageLink) are followed on the same host for up to 10 pages; complete=false means more pages remained, and a response with no pagesRead or complete had no next page, so its list is complete (say so, never "pagination not reported").
+        - Paginated GET results (nextLink, @odata.nextLink, NextPageLink, including sessions@odata.nextLink on Copilot user usage detail) are followed on the same host for up to 10 pages; complete=false means more pages remained, and a response with no pagesRead or complete had no next page, so its list is complete (say so, never "pagination not reported"). Page coverage is not source freshness. Use the dedicated /sessions collection with $top=100 and id included for full session lists. A session without an identifier may be missing even on a complete read.
         Filter, aggregate and limit at the source ($filter/$top where supported, KQL summarize/project, Cost Management grouping), aggregating before limiting. Preserve scope, dates, currency, cost type, pagination and partial coverage in the answer.
         """;
 
@@ -99,6 +99,14 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         {
             var verb = string.IsNullOrWhiteSpace(method) ? "GET" : method.Trim().ToUpperInvariant();
             var text = ModelJson.Text(body);
+            if (verb == "GET" && urls.Length <= MaxUrls && string.IsNullOrEmpty(text) && string.IsNullOrEmpty(tokens.CopilotCostToken)
+                && (string.IsNullOrWhiteSpace(query) || string.IsNullOrWhiteSpace(combine))
+                && urls.All(line => ResolveTarget(line) is { } target && Classify(target) == Service.Graph && IsCopilotCostPath(target.AbsolutePath)))
+            {
+                using var missing = HttpHelper.Telemetry.StartActivity("QueryAzure");
+                missing?.SetTag("query.service", "copilotcost");
+                return HttpHelper.TokenMissing("CopilotCostToken", missing, "graph");
+            }
             return await FanOutAsync(urls, method, body, query, async (target, token) =>
             {
                 using var activity = HttpHelper.Telemetry.StartActivity("QueryAzure");
@@ -242,6 +250,13 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             return $"HTTP 400 BadRequest\nSeveral urls (one per line, at most {MaxUrls} per call) are all GET without body, or all POST with one body sent to each. No request was sent.";
         if (!string.IsNullOrWhiteSpace(query) && !string.IsNullOrWhiteSpace(combine))
             return "HTTP 400 BadRequest\nUse query (run on each response) or combine (run once over all responses), not both. No request was sent.";
+        // One invalid shared period otherwise consumes a serialized request for every subscription.
+        if (verb == "POST" && urls.Select(ResolveTarget).FirstOrDefault(uri => uri is not null && Classify(uri) == Service.Arm
+            && IsCostQueryPath(uri.AbsolutePath)) is { } cost)
+        {
+            var (canonical, _) = WithoutCurrencyGrouping(cost.AbsolutePath, CanonicalJsonBody(ModelJson.Text(body)));
+            if (ValidateCostQueryBody(cost.AbsolutePath, canonical) is { } error) return error;
+        }
         if (!string.IsNullOrWhiteSpace(combine)) return await CombineAsync(urls, combine.Trim(), send, cancellationToken);
         var schemas = new ConcurrentDictionary<Type, int>();
         using var gate = new SemaphoreSlim(UrlConcurrency);
@@ -802,6 +817,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
 
             var waitSeconds = Math.Max(1, response.Headers.RetryAfter?.Delta?.TotalSeconds
                 ?? Math.Min(Math.Pow(2, attempt) + Random.Shared.NextDouble(), 30));
+            ToolExecutionContext.MarkRetry();
             activity?.SetTag($"pricing.retry_{attempt}", $"{status}, waiting {waitSeconds:F0}s");
             if (Activity.Current?.GetBaggageItem("finops.turn.id") is { } turnKey
                 && HttpHelper.RetryReporters.TryGetValue(turnKey, out var report))
@@ -896,9 +912,9 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             ? AnnotateRoot(response, "_access", GitHubAccessNote) : response;
 
     /// <summary>
-    /// Follows same-origin nextLink/@odata.nextLink pages of a successful GET, merging their value arrays.
-    /// Adds pagesRead and complete only when a next link exists; a failed later page keeps earlier pages
-    /// and reports partial coverage instead of failing the call.
+    /// Follows same-origin nextLink/@odata.nextLink pages. An expanded session list starts in the detail object;
+    /// its continuation is the ordinary child collection, with value and @odata.nextLink.
+    /// A failed later page keeps earlier rows and reports partial coverage instead of failing the call.
     /// </summary>
     internal static async Task<string> PaginateAsync(string response, Uri origin, int maxPages, Func<Uri, Task<string>> fetch)
     {
@@ -907,15 +923,54 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         JsonObject? root;
         try { root = JsonNode.Parse(body) as JsonObject; }
         catch (JsonException) { return response; }
-        if (root?["value"] is not JsonArray items) return response;
-        var linkName = new[] { "nextLink", "@odata.nextLink" }.FirstOrDefault(name => NextLink(root, name, origin) is not null);
+        if (root is null) return response;
+        var copilot = Classify(origin) == Service.Graph && IsCopilotCostPath(origin.AbsolutePath);
+        var detail = copilot && origin.AbsolutePath.Contains("/usageReports/userUsageDetails/", StringComparison.OrdinalIgnoreCase);
+        var expanded = detail && (root["sessions"] is JsonArray || root["sessions@odata.nextLink"] is not null);
+        var sessions = expanded || (detail && origin.AbsolutePath.TrimEnd('/').EndsWith("/sessions", StringComparison.OrdinalIgnoreCase));
+        var linkName = expanded ? "sessions@odata.nextLink" : new[] { "nextLink", "@odata.nextLink" }
+            .FirstOrDefault(name => copilot ? root[name] is not null : NextLink(root, name, origin) is not null);
         if (linkName is null) return response;
-        var next = NextLink(root, linkName, origin);
+        if (root[expanded ? "sessions" : "value"] is not JsonArray items)
+        {
+            if (!copilot) return response;
+            root["complete"] = false;
+            root["pageFailure"] = "The collection with a continuation was missing. Coverage is partial.";
+            return preamble + root.ToJsonString();
+        }
+        var expectedPath = origin.AbsolutePath.TrimEnd('/') + (expanded ? "/sessions" : "");
+        var pageLink = expanded ? "@odata.nextLink" : linkName;
+        var current = root;
+        var currentLink = linkName;
+        var visited = new HashSet<string>(StringComparer.Ordinal) { origin.AbsoluteUri };
+        var ids = sessions ? new HashSet<string>(StringComparer.Ordinal) : null;
         var pages = 1;
         string? failure = null;
-        while (next is not null && pages < maxPages)
+        if (ids is not null)
         {
-            var page = await fetch(next);
+            foreach (var item in items.OfType<JsonObject>().ToArray())
+                if (RepeatedSession(item)) items.Remove(item);
+        }
+        Uri? next = null;
+        while (current[currentLink] is not null)
+        {
+            next = NextLink(current, currentLink, origin);
+            if (next is null || !visited.Add(next.AbsoluteUri)
+                || copilot && (!string.Equals(next.AbsolutePath.TrimEnd('/'), expectedPath, StringComparison.OrdinalIgnoreCase)
+                    || !SameReportWindow(origin, next)))
+            {
+                failure = "Invalid or repeated continuation. Earlier pages are included; coverage is partial.";
+                next = null;
+                break;
+            }
+            if (pages >= maxPages) break;
+            string page;
+            try { page = await fetch(next); }
+            catch (Exception ex) when (ex is TimeoutException or HttpRequestException)
+            {
+                failure = "A later page did not respond. Earlier pages are included; coverage is partial.";
+                break;
+            }
             var (pagePreamble, pageBody) = ResponseShaper.SplitPreamble(page);
             JsonObject? pageRoot = null;
             if (pagePreamble.StartsWith("HTTP 2", StringComparison.Ordinal))
@@ -923,27 +978,52 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
                 catch (JsonException) { }
             if (pageRoot?["value"] is not JsonArray pageItems)
             {
-                failure = page.Split('\n')[0];
+                failure = (pagePreamble.StartsWith("HTTP ", StringComparison.Ordinal) ? pagePreamble.Split('\n')[0] : "Invalid response")
+                    + " on a later page; earlier pages are included and coverage is partial.";
                 break;
             }
             foreach (var item in pageItems.ToArray())
             {
+                if (item is JsonObject row && RepeatedSession(row)) continue;
                 pageItems.Remove(item);
                 items.Add(item);
             }
             pages++;
-            next = NextLink(pageRoot, linkName, origin);
+            current = pageRoot;
+            currentLink = pageLink;
+            next = null;
         }
+        if (expanded && root["sessionCount"] is JsonValue count && count.TryGetValue<int>(out var expected) && expected != items.Count)
+            failure ??= "The returned session count differs from the list. Coverage is partial.";
+        if (pages == 1 && next is null && failure is null) return response;
         root[linkName] = next?.AbsoluteUri;
         root["pagesRead"] = pages;
-        root["complete"] = next is null;
-        if (failure is not null) root["pageFailure"] = failure + " on a later page; earlier pages are included and coverage is partial.";
+        root["complete"] = next is null && failure is null;
+        if (failure is not null) root["pageFailure"] = failure;
         return preamble + root.ToJsonString();
+
+        bool RepeatedSession(JsonObject row)
+        {
+            if (ids is null || row["id"] is not JsonValue id || !id.TryGetValue<string>(out var key)
+                || string.IsNullOrEmpty(key) || ids.Add(key)) return false;
+            failure = "Session rows repeated while paging. Repeated IDs are counted once; coverage is partial.";
+            return true;
+        }
+    }
+
+    private static bool SameReportWindow(Uri origin, Uri next)
+    {
+        var selectors = QueryHelpers.ParseQuery(origin.Query);
+        var continuation = QueryHelpers.ParseQuery(next.Query);
+        foreach (var key in new[] { "startDateTime", "endDateTime", "startDate", "endDate", "month" })
+            if (selectors.TryGetValue(key, out var original) && continuation.TryGetValue(key, out var value) && original != value)
+                return false;
+        return true;
     }
 
     private static Uri? NextLink(JsonObject root, string name, Uri origin) =>
         root[name] is JsonValue value && value.TryGetValue<string>(out var text)
-        && Uri.TryCreate(text, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps && link.IsDefaultPort
+        && Uri.TryCreate(text, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps && link.IsDefaultPort && link.Fragment.Length == 0
         && link.UserInfo.Length == 0 && string.Equals(link.IdnHost, origin.IdnHost, StringComparison.OrdinalIgnoreCase) ? link : null;
 
     /// <summary>
@@ -1308,9 +1388,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     // A TagKey grouping named Currency is a real tag and is kept.
     internal static (string? Body, bool Removed) WithoutCurrencyGrouping(string path, string? body)
     {
-        var queryIndex = path.IndexOf('?');
-        var requestPath = (queryIndex < 0 ? path : path[..queryIndex]).TrimEnd('/');
-        if (body is null || !requestPath.EndsWith("/Microsoft.CostManagement/query", StringComparison.OrdinalIgnoreCase)) return (body, false);
+        if (body is null || !IsCostQueryPath(path)) return (body, false);
         try
         {
             if (JsonNode.Parse(body) is not JsonObject root || root["dataset"] is not JsonObject dataset
@@ -1325,16 +1403,25 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         catch (JsonException) { return (body, false); }
     }
 
+    private static bool IsCostQueryPath(string path) =>
+        path.Split('?', 2)[0].TrimEnd('/').EndsWith("/Microsoft.CostManagement/query", StringComparison.OrdinalIgnoreCase);
+
     internal static string? ValidateCostQueryBody(string path, string? body)
     {
-        var queryIndex = path.IndexOf('?');
-        var requestPath = (queryIndex < 0 ? path : path[..queryIndex]).TrimEnd('/');
-        if (!requestPath.EndsWith("/Microsoft.CostManagement/query", StringComparison.OrdinalIgnoreCase)) return null;
+        if (!IsCostQueryPath(path)) return null;
         try
         {
             using var document = JsonDocument.Parse(body ?? "");
             if (document.RootElement.ValueKind != JsonValueKind.Object)
                 return "HTTP 400 BadRequest\nCost Management query body must be a JSON object. No request was sent.";
+            if (document.RootElement.TryGetProperty("timePeriod", out var period))
+            {
+                if (period.ValueKind != JsonValueKind.Object || !TryDate(period, "from", out var from)
+                    || !TryDate(period, "to", out var to) || from > to)
+                    return "HTTP 400 BadRequest\nCost Management timePeriod needs ISO dates from and to in chronological order. No request was sent.";
+                if (from.Year < 9999 && to.Date >= from.Date.AddYears(1))
+                    return "HTTP 400 BadRequest\nCost Management queries cover at most one year. Split the entire requested range into non-overlapping UTC periods of at most one year each (to is inclusive); combine all periods for each scope. No request was sent.";
+            }
             if (document.RootElement.TryGetProperty("dataset", out var dataset)
                 && dataset.ValueKind == JsonValueKind.Object && dataset.TryGetProperty("grouping", out var grouping))
             {
@@ -1348,6 +1435,14 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         catch (JsonException)
         {
             return "HTTP 400 BadRequest\nCost Management query body must be valid JSON. No request was sent.";
+        }
+
+        static bool TryDate(JsonElement period, string key, out DateTimeOffset date)
+        {
+            date = default;
+            return period.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+                && DateTimeOffset.TryParse(value.GetString(), CultureInfo.InvariantCulture,
+                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out date);
         }
     }
 

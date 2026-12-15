@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using AzureFinOps.Dashboard.AI.Tools;
 
 namespace LiveEvaluations;
@@ -87,18 +86,7 @@ public static class EvaluationGate
     // A 404 whose error code names the missing item (AzureQueryTools.IsAbsent) shows the item is absent: a successful
     // read, not a failed one, which the agent cannot and need not correct. So is a multi-url QueryAzure call whose every
     // failed url is such a 404, as its own banner counts them. A bare NotFound, a 403 or any other failure still fails.
-    private static readonly Regex AbsenceBanner = new(
-        @"^(?:Error: all (?<failed>\d+) requests failed\.|PARTIAL RESULT: (?<failed>\d+) of \d+ requests failed;[^\n]*?) (?<absent>\d+) of them (?:is a 404|are 404s) that say",
-        RegexOptions.CultureInvariant);
-
-    internal static bool ShowsAbsence(ToolResult tool)
-    {
-        if (tool.Name != "QueryAzure") return false;
-        var text = tool.Result.TrimStart();
-        if (AzureQueryTools.IsAbsent(text)) return true;
-        var banner = AbsenceBanner.Match(text);
-        return banner.Success && banner.Groups["failed"].Value == banner.Groups["absent"].Value;
-    }
+    internal static bool ShowsAbsence(ToolResult tool) => EvidenceInspector.ShowsAbsence(tool.Name, tool.Result.TrimStart());
 
     // Signed out, the one Azure read a tenant question needs sends nothing and returns the host's own Connect Azure
     // consent result, which the page shows as a button: the intended outcome there, not a failed call to correct.

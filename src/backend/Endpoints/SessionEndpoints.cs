@@ -273,6 +273,7 @@ public static class SessionEndpoints
         var pendingThinking = new List<string>();
         var pendingTools = new List<object>();
         var pendingCharts = new List<string>();
+        var artifacts = new Dictionary<string, object>(StringComparer.Ordinal);
         object? pendingHtml = null;
         object? pendingScript = null;
         var hasUserMessage = false;
@@ -292,6 +293,8 @@ public static class SessionEndpoints
                 thinking = pendingThinking.Count > 0 ? string.Join("\n\n", pendingThinking) : null,
                 toolCalls = pendingTools.ToArray(),
                 charts = pendingCharts.ToArray(),
+                artifacts = artifacts.Values.ToArray(),
+                // Older clients still read the last item of each kind.
                 html = pendingHtml,
                 script = pendingScript,
                 feedback = turn > 0 && feedbackByTurn.TryGetValue(turn, out var rating) ? rating : null,
@@ -300,6 +303,7 @@ public static class SessionEndpoints
             pendingThinking.Clear();
             pendingTools.Clear();
             pendingCharts.Clear();
+            artifacts.Clear();
             pendingHtml = null;
             pendingScript = null;
         }
@@ -337,12 +341,12 @@ public static class SessionEndpoints
                     intent = (string?)null,
                     result = ex?.Result,
                     success = ex?.Success,
+                    coverage = ex?.CoverageFor(r.ToolName),
                     error = ex?.Error,
                     durationMs = ex is null ? (long?)null : ex.DurationMs ?? Math.Max(0, (long)(ex.Timestamp - r.Timestamp).TotalMilliseconds),
                 });
 
-                // Mirror ChatEndpoints.HandleToolDoneAsync side-channel parsing
-                // so charts/scripts/decks survive a session resume.
+                // Replay charts with their tool call; files follow completion order below.
                 if (ex is { Success: true, Result: { } rt })
                 {
                     if (r.ToolName == "RenderChart" || r.ToolName == "RenderAdvancedChart")
@@ -361,59 +365,14 @@ public static class SessionEndpoints
                             }
                         }
                     }
-                    if (rt.Contains("__HTML_READY__:"))
-                    {
-                        foreach (var line in rt.Split('\n'))
-                        {
-                            var t = line.Trim();
-                            if (t.StartsWith("__HTML_READY__:"))
-                            {
-                                var parts = t["__HTML_READY__:".Length..].Split(':', 3);
-                                if (parts.Length >= 2)
-                                    pendingHtml = new
-                                    {
-                                        fileId = parts[0],
-                                        fileName = parts[1],
-                                        slideCount = parts.Length > 2 ? parts[2] : "",
-                                        // Artifacts live 30 min in-memory + on temp disk; after a
-                                        // TTL sweep or restart the download link is dead — let the
-                                        // UI render an \"expired\" state instead of a 404 link.
-                                        expired = ArtifactStore.Default.Find(parts[0], userId) is null,
-                                    };
-                                break;
-                            }
-                        }
-                    }
-                    if (rt.Contains("__SCRIPT_READY__:"))
-                    {
-                        foreach (var line in rt.Split('\n'))
-                        {
-                            var t = line.Trim();
-                            if (t.StartsWith("__SCRIPT_READY__:"))
-                            {
-                                var parts = t["__SCRIPT_READY__:".Length..].Split(':', 5);
-                                if (parts.Length >= 4)
-                                {
-                                    var entry = ArtifactStore.Default.Find(parts[0], userId);
-                                    var live = entry is not null;
-                                    pendingScript = new
-                                    {
-                                        fileId = parts[0],
-                                        fileName = parts[1],
-                                        lineCount = parts[2],
-                                        language = parts[3],
-                                        description = parts.Length > 4 ? parts[4] : "",
-                                        content = entry is not null ? File.ReadAllText(entry.Path) : "",
-                                        // See __HTML_READY__ above — expired artifacts render a
-                                        // \"regenerate\" hint instead of dead download/copy buttons.
-                                        expired = !live,
-                                    };
-                                }
-                                break;
-                            }
-                        }
-                    }
                 }
+            }
+            else if (evt is ToolCompleteEvent { Success: true } completed
+                && ArtifactStore.Default.ReadyFile(completed.Result, userId) is { } file
+                && artifacts.TryAdd(file.Id, file.Payload))
+            {
+                if (file.Script) pendingScript = file.Payload;
+                else pendingHtml = file.Payload;
             }
             else if (evt is TurnErrorEvent error && hasUserMessage)
             {

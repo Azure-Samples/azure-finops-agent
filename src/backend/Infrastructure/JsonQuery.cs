@@ -886,7 +886,7 @@ internal static partial class JsonQuery
     private static readonly HashSet<string> MetadataFields = new(StringComparer.Ordinal)
     {
         "complete", "partial", "pagesRead", "pages", "pageFailure", "count", "retrievedAtUtc", "source", "filter", "currencyCode",
-        "nextLink", "@odata.nextLink", "NextMarker", "_finops", "_request", "_apiVersion", "sourceEvidence",
+        "nextLink", "@odata.nextLink", "sessions@odata.nextLink", "NextMarker", "_finops", "_request", "_apiVersion", "sourceEvidence",
     };
 
     private sealed class Budget(CancellationToken cancellationToken)

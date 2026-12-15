@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -31,9 +32,11 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
         Func<DateTimeOffset, bool, Task>? reportCooldown = null)
     {
         var tenant = _tenants.GetOrAdd(tenantKey, _ => new TenantState());
+        var queued = Stopwatch.GetTimestamp();
         await tenant.Gate.WaitAsync(cancellationToken);
         try
         {
+            Activity.Current?.SetTag("cost.queue_ms", Stopwatch.GetElapsedTime(queued).TotalMilliseconds);
             var now = _clock.GetUtcNow();
             DateTimeOffset retryAt;
             lock (tenant.Sync) retryAt = tenant.RetryAtUtc;

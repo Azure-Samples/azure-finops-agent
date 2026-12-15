@@ -63,6 +63,31 @@ internal sealed class ArtifactStore
             && File.Exists(entry.Path) && new FileInfo(entry.Path).LinkTarget is null ? entry : null;
     }
 
+    // The same owner-checked projection feeds the live ready event and each file on a restored answer.
+    internal (string Id, bool Script, object Payload)? ReadyFile(string? result, long owner)
+    {
+        if (result is null) return null;
+        var script = result.StartsWith("__SCRIPT_READY__:", StringComparison.Ordinal);
+        if (!script && !result.StartsWith("__HTML_READY__:", StringComparison.Ordinal)) return null;
+        var parts = result.Split('\n', 2)[0].TrimEnd().Split(':', script ? 6 : 4);
+        if (parts.Length < (script ? 5 : 3) || !Guid.TryParseExact(parts[1], "N", out _)) return null;
+        var fileId = parts[1];
+        var entry = Find(fileId, owner);
+        var fileName = entry?.FileName ?? parts[2];
+        var expiresUtc = entry?.ExpiresUtc;
+        var expired = entry is null;
+        if (!script)
+            return (fileId, false, new { type = "html_ready", fileId, fileName, expired, expiresUtc, slideCount = parts.ElementAtOrDefault(3) ?? "" });
+        return (fileId, true, new
+        {
+            type = "script_ready", fileId, fileName, expired, expiresUtc,
+            lineCount = parts[3],
+            language = parts[4],
+            description = parts.ElementAtOrDefault(5) ?? "",
+            content = entry is null ? "" : File.ReadAllText(entry.Path),
+        });
+    }
+
     internal bool Remove(string id, long owner)
     {
         lock (_sync)

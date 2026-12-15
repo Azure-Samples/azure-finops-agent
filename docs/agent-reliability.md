@@ -4,6 +4,9 @@ These are the execution, evidence, retention and verification contracts the host
 
 ## Turn Execution
 
+- A browser-generated `streamId` joins start, first text, completion and recovery. `chat.stream.bound` associates it with the server's `requestId` and actual session, even for a new chat. Check delivery separately from execution: `rendered`, `unseen`, `recovered`, `switched_away`, `empty` or `error`. A missing browser event does not prove an answer was lost. Never re-send on reconnect.
+- `tool_done.coverage` is persisted and shared by live activity, transcript replay and session review. Older records are classified from the saved result. A failed batch member does not erase the usable rows, and a successful SDK callback does not turn a partial read into a complete one. Job rows show the last run's partial, blocked or failed outcome independently of schedule state.
+- An answer's `artifacts` list keeps one entry per file ID in completion order; `html` and `script` remain for older clients. Preview, download and expiry are per file and owner. Counts of offered files, preview opens and download clicks do not contain filenames.
 - One Agent Framework agent serves every conversation. Each turn receives the owner's tool instances, built from that user's tokens, so ownership is bound in the tools rather than checked by a wrapper. Agent Framework's `FunctionInvokingChatClient` invokes them and runs independent calls concurrently.
 - One turn runs per conversation. Stop cancels the run's token, and the turn gate stays held until the run reports a terminal state. A browser disconnect does not cancel the turn; the answer is persisted and the browser reconciles against the server gate and transcript.
 - The response chain advances only after a successful run, so a stopped or failed turn leaves the previous response ID and no unanswered tool calls. An expired chain (`previous response` 400/404) resets to a fresh model context while the visible transcript remains.
@@ -14,7 +17,7 @@ These are the execution, evidence, retention and verification contracts the host
 
 ## Cost Management Throttling
 
-- Cost Management `/query` and `/forecast` are serialized per tenant. The host honors the longest standard, Cost Management or Consumption retry header, waits 60 seconds when none is given, and retries once when the service delay is at most five minutes; longer waits are returned intact.
+- Cost Management `/query` and `/forecast` are serialized per tenant. The host honors the longest standard, Cost Management or Consumption retry header and limits automatic throttle waits to five minutes per query and at most five attempts. Measure `cost.queue_ms` separately from service time and retry waits.
 - After a final 429 the turn makes no further Cost Management calls, even after the deadline passes. New turns can wait out an existing short cooldown.
 - Cooldown SSE events carry `retryAtUtc` and `willRetry`. The UI shows waiting and exhausted states in the chat and the execution sidebar and labels a terminal 429 as throttled, never as success.
 - Cached responses are bound to the credential and the canonical request, are annotated as cached, and are never presented as freshly measured billing data.

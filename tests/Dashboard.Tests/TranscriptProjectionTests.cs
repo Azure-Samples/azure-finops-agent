@@ -1,11 +1,53 @@
 using System.Text.Json;
 using AzureFinOps.Dashboard.Endpoints;
 using AzureFinOps.Dashboard.AI.Runtime;
+using AzureFinOps.Dashboard.AI.Tools;
+using AzureFinOps.Dashboard.Infrastructure;
 
 namespace Dashboard.Tests;
 
 public sealed class TranscriptProjectionTests
 {
+    [Fact]
+    public void ReportCardsReplayInCompletionOrderAndExpireIndividually()
+    {
+        var store = ArtifactStore.Default;
+        var first = store.Register(101, "a.html", "text/html", [1]);
+        var second = store.Register(101, "b.html", "text/html", [2]);
+        var third = store.Register(101, "c.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", [3]);
+        try
+        {
+            store.Remove(second.Id, 101);
+            ToolCompleteEvent Ready(ArtifactStore.Entry entry) =>
+                new(entry.Id, true, $"__HTML_READY__:{entry.Id}:{entry.FileName}:1 row", null);
+            using var result = Project(new UserMessageEvent("Three files"), Ready(first), Ready(second), Ready(first), Ready(third),
+                new UserMessageEvent("Next"), new AssistantMessageEvent("answer", "Done"));
+            var files = result.RootElement[1].GetProperty("artifacts").EnumerateArray().ToArray();
+            Assert.Equal([first.Id, second.Id, third.Id], files.Select(file => file.GetProperty("fileId").GetString()));
+            Assert.Equal([false, true, false], files.Select(file => file.GetProperty("expired").GetBoolean()));
+            Assert.Empty(result.RootElement[3].GetProperty("artifacts").EnumerateArray());
+        }
+        finally
+        {
+            foreach (var entry in new[] { first, second, third }) store.Remove(entry.Id, 101);
+        }
+    }
+
+    [Fact]
+    public void ReplayReconstructsCoverageFromLegacyResultsWithoutCountingKnownAbsencesAsFailures()
+    {
+        const string batch = "PARTIAL RESULT: 2 of 3 requests failed; a failed request is unknown, not empty. 1 of them is a 404 that says the requested item does not exist, which shows it is absent.\n";
+        using var result = Project(new UserMessageEvent("Scope check"), new ToolStartEvent("a", "QueryAzure", "{}"),
+            new ToolCompleteEvent("a", true, batch, null));
+        var coverage = result.RootElement[1].GetProperty("toolCalls")[0].GetProperty("coverage");
+        Assert.Equal("partial", coverage.GetProperty("State").GetString());
+        Assert.Equal(1, coverage.GetProperty("Unavailable").GetInt32());
+        Assert.Equal(3, coverage.GetProperty("Total").GetInt32());
+        Assert.Equal("absent", EvidenceInspector.Classify("QueryAzure", true, batch.Replace("2 of 3", "1 of 3")).State);
+        Assert.Equal("pending", EvidenceInspector.Classify("ApplyAzureChange", true, "HTTP 202 Accepted\n{}").State);
+        Assert.Equal("recovered", EvidenceInspector.Classify("QueryAzure", true, "HTTP 200 OK\n{}", true).State);
+    }
+
     [Fact]
     public void SessionFailureRetainsItsReasonAfterPartialAnswers()
     {

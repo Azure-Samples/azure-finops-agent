@@ -367,6 +367,7 @@ public static partial class HttpHelper
             new KeyValuePair<string, object?>("status", (int)res.StatusCode));
         if (retryCount > 0)
         {
+            ToolExecutionContext.MarkRetry();
             RetryWaitMs.Record(totalWaitSec * 1000.0,
                 new KeyValuePair<string, object?>("tool", telemetryPrefix));
             Logger?.LogWarning("HTTP retried {Tool} retries={Retries} totalWaitSec={Wait:F1} totalMs={Total:F0} url={Url}",

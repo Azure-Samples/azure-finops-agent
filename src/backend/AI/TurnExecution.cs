@@ -105,8 +105,8 @@ internal sealed class TurnExecution
         _calls.TryGetValue(done.CallId, out var call);
         var name = call?.ToolName ?? "unknown";
         var text = done.Result ?? done.Error ?? "";
-        var evidence = EvidenceInspector.Inspect(text);
-        var success = done.Success && evidence.Success;
+        var evidence = done.CoverageFor(name);
+        var success = done.Success && evidence.Successful;
         RecordTool(success);
         if (EvidenceInspector.EvidenceTools.Contains(name) && !text.StartsWith(AzureQueryTools.CalculationPrefix, StringComparison.Ordinal))
             ToolEvidence.Enqueue(new(name, success, evidence.Fresh, evidence.Partial, DateTimeOffset.UtcNow,

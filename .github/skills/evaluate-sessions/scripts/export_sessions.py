@@ -129,6 +129,25 @@ def reports_failure(tool: str | None, result: str) -> bool:
     return True
 
 
+def tool_coverage(event: dict, tool: str | None, result: str) -> dict:
+    """Use the server's classification; historical transcripts have only the raw tool result."""
+    if isinstance(coverage := event.get("coverage"), dict) and coverage.get("state"):
+        return coverage
+    text = result.lstrip()
+    if event.get("success") is False or reports_failure(tool, text):
+        return {"state": "access_required" if '"consent_required"' in text else "failed"}
+    if tool == "QueryAzure" and (text.startswith("HTTP 404") or
+            ((banner := ABSENCE_BANNER.match(text)) and (banner[1] or banner[2]) == banner[3])):
+        return {"state": "absent"}
+    if text.startswith("HTTP 202 ") or (tool == "ApplyAzureChange" and text.startswith("HTTP 201 ")):
+        return {"state": "pending"}
+    if "PARTIAL RESULT" in text or re.search(r'"complete"\s*:\s*false|"partial"\s*:\s*true', text):
+        return {"state": "partial"}
+    if re.search(r'"cacheStatus"\s*:\s*"(cached|stale_during_cooldown)"', text):
+        return {"state": "cached"}
+    return {"state": "complete"}
+
+
 def split_user_message(raw: str | None) -> tuple[str | None, str | None]:
     """(host-injected context, the user's own words), as SessionEndpoints.VisibleUserText separates them."""
     text = (raw or "").strip()
@@ -504,13 +523,21 @@ AppEvents
 | order by at asc
 """)
         sessions: dict[str, dict] = {}
+        # A first send can precede its session ID; the host's bound event identifies the actual turn.
+        bindings = {}
         for row in rows:
-            entry = sessions.setdefault(row["sid"], {"countries": set(), "excludedCountry": False, "excludedBrowser": False, "events": []})
+            props = row["properties"]
+            row["properties"] = props if isinstance(props, dict) else json.loads(props or "{}")
+            if row["name"] == "chat.stream.bound" and (stream_id := row["properties"].get("streamId")):
+                bindings[stream_id] = row["sid"]
+        for row in rows:
+            properties = row["properties"]
+            sid = bindings.get(properties.get("streamId"), row["sid"])
+            entry = sessions.setdefault(sid, {"countries": set(), "excludedCountry": False, "excludedBrowser": False, "events": []})
             if row["country"]:
                 entry["countries"].add(row["country"])
             entry["excludedCountry"] |= row["country"] in self.args.exclude_country
             entry["excludedBrowser"] |= bool(row["flagged"])
-            properties = row["properties"] if isinstance(row["properties"], dict) else json.loads(row["properties"] or "{}")
             entry["events"].append({"at": row["at"], "name": row["name"], "properties": properties})
         log(f"browser telemetry: {len(rows)} events in {len(sessions)} conversations")
         return sessions
@@ -625,17 +652,30 @@ union
     def streams(browser: dict | None) -> list[dict]:
         """The browser's chat streams in order: when each started, its first answer text, and how it ended."""
         streams: list[dict] = []
+        by_id = {}
         for event in (browser or {}).get("events", []):
             name, properties = event["name"], event["properties"]
+            stream_id = properties.get("streamId")
             if name == "chat.stream.start":
                 streams.append({"start": parse_time(event["at"]), "firstTextSeconds": None, "done": None, "severed": False,
+                                "requestId": None, "recovered": False,
                                 "attachments": int(properties["attachments"]) if str(properties.get("attachments", "")).isdigit() else None})
-            elif streams and name == "chat.stream.firstDelta" and str(properties.get("ms", "")).isdigit():
-                streams[-1]["firstTextSeconds"] = round(int(properties["ms"]) / 1000, 1)
-            elif streams and name == "chat.stream.done":
-                streams[-1]["done"] = properties
-            elif streams and name == "chat.stream.severed":
-                streams[-1]["severed"] = True
+                if stream_id:
+                    by_id[stream_id] = streams[-1]
+                continue
+            stream = by_id.get(stream_id) if stream_id else (streams[-1] if streams else None)
+            if stream is None:
+                continue
+            if name == "chat.stream.bound":
+                stream["requestId"] = properties.pop("requestId", None)
+            elif name == "chat.stream.firstDelta" and str(properties.get("ms", "")).isdigit():
+                stream["firstTextSeconds"] = round(int(properties["ms"]) / 1000, 1)
+            elif name == "chat.stream.done":
+                stream["done"] = properties
+            elif name == "chat.stream.severed":
+                stream["severed"] = True
+            elif name == "chat.stream.recovered":
+                stream["recovered"] = True
         return streams
 
     @staticmethod
@@ -672,10 +712,12 @@ union
                 turns[-1]["events"].append(event)
 
         records, streams, output = list(candidate["records"]), self.streams(browser), []
+        bound = {s["requestId"]: s for s in streams if s["requestId"]}
+        streams = [s for s in streams if not s["requestId"]]
         for index, turn in enumerate(turns):
             at = parse_time(turn["at"])
             record = take_nearest(records, at, lambda r: parse_time(r["StartedUtc"]))
-            stream = take_nearest(streams, at, lambda s: s["start"])
+            stream = (bound.pop(record["RequestId"], None) if record else None) or take_nearest(streams, at, lambda s: s["start"])
             calls, by_id, answers, approvals, errors, consent, last = [], {}, [], [], [], [], at
             for event in turn["events"]:
                 if event.get("timestamp"):
@@ -692,9 +734,10 @@ union
                         calls.append(call)
                     result = event.get("result") or ""
                     # A consent_required result is shown to the user live as a button labelled with the access to grant.
-                    if '"consent_required"' in result[:400]:
+                    if '"consent_required"' in result:
                         consent.extend(label for label in re.findall(r'"label"\s*:\s*"([^"]+)"', result) if label not in consent)
-                    call.update(success=event.get("success") is not False and not reports_failure(call.get("tool"), result),
+                    coverage = tool_coverage(event, call.get("tool"), result)
+                    call.update(coverage=coverage, success=coverage["state"] in ("complete", "absent", "recovered"),
                                 seconds=round(event["durationMs"] / 1000, 1) if event.get("durationMs") is not None else None,
                                 error=bounded(event.get("error"), 2000), resultCharacters=len(result),
                                 result=bounded(result, args.max_tool_result) if result else None)
@@ -730,7 +773,9 @@ union
                 # attachments: files or images the user attached to this message; attached images are not in the record.
                 "browser": {"firstTextSeconds": stream["firstTextSeconds"], "severed": stream["severed"],
                             "attachments": stream["attachments"],
-                            "renderedLive": done.get("committedToView") == "true" and done.get("renderable") == "true" if done else None,
+                            "delivery": "recovered" if stream["recovered"] else done.get("delivery"),
+                            "renderedLive": done["delivery"] == "rendered" if done.get("delivery") else
+                            done.get("committedToView") == "true" and done.get("renderable") == "true" if done else None,
                             "switchedAway": done.get("committedToView") == "false" if done else None}
                 if stream else None,
                 "run": self.run_summary(runs),
@@ -867,7 +912,9 @@ union
                 "conversation": record["conversation"], "owner": record["owner"], "ownerKind": record["ownerKind"],
                 "clientCountries": record["clientCountries"], "started": record["started"], "lastActivity": record["lastActivity"],
                 "turns": record["turnCount"], "toolCalls": sum(len(t["toolCalls"]) for t in turns),
-                "failedToolCalls": sum(1 for t in turns for c in t["toolCalls"] if c.get("success") is False),
+                "failedToolCalls": sum(1 for t in turns for c in t["toolCalls"]
+                                       if (c.get("coverage") or {}).get("state") in ("failed", "throttled", "access_required")),
+                "partialToolCalls": sum(1 for t in turns for c in t["toolCalls"] if (c.get("coverage") or {}).get("state") == "partial"),
                 "turnsWithError": sum(1 for t in turns if t["errors"]), "turnsWithoutAnswer": sum(1 for t in turns if not t["answers"]),
                 "userRatings": record["userRatings"], "characters": characters,
                 "firstQuestion": bounded(next((t["question"] for t in turns if t["question"]), None), 160),

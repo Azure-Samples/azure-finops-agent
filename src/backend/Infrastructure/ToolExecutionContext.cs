@@ -16,6 +16,14 @@ internal sealed class ToolExecutionContext : IDisposable
     /// whole batch finishes, so the stream alone would show every call as long as the slowest one.
     /// </summary>
     internal ConcurrentDictionary<string, long> ToolDurations { get; } = new(StringComparer.Ordinal);
+    internal ConcurrentDictionary<string, byte> RetriedCalls { get; } = new(StringComparer.Ordinal);
+    internal ConcurrentDictionary<string, byte> ReportedLevels { get; } = new(StringComparer.Ordinal);
+
+    internal static void MarkRetry()
+    {
+        if (Microsoft.Extensions.AI.FunctionInvokingChatClient.CurrentContext?.CallContent.CallId is { } id)
+            Current?.RetriedCalls.TryAdd(id, 0);
+    }
 
     internal ToolExecutionContext(string? sessionId, long? userId, CancellationToken cancellationToken)
     {

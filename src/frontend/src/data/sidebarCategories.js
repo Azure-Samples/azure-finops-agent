@@ -125,21 +125,29 @@ const connectedAllCostPrompts = [
   {
     label: "What did everything cost last week?",
     badge: "Preview",
+    requiresCopilotCost: true,
+    azureOnlyPrompt: "Show only charges recorded in Azure Cost Management for the last 7 days including today, by service. Do not query Microsoft Graph or add estimates.",
     prompt: `What did everything we use cost in the last 7 days, today included: ${PRODUCTS}?`,
   },
   {
     label: "What will this month cost in total?",
     badge: "Preview",
+    requiresCopilotCost: true,
+    azureOnlyPrompt: "Show only Azure Cost Management actuals and the inclusive forecast for this month. Do not query Microsoft Graph or add separate projections.",
     prompt: `What has everything we use cost so far this month, and what will the whole month cost: ${PRODUCTS}?`,
   },
   {
     label: "Daily cost of everything this week",
     badge: "Preview",
+    requiresCopilotCost: true,
+    azureOnlyPrompt: "Chart only the last 7 days of Azure Cost Management charges, including today, stacked by service. No Microsoft Graph or list-price estimates.",
     prompt: `Show a stacked daily chart of everything we spent in the last 7 days, today included, one series per product: ${PRODUCTS}.`,
   },
   {
     label: "Where is my AI money going?",
     badge: "Preview",
+    requiresCopilotCost: true,
+    azureOnlyPrompt: "Show only AI charges recorded in Azure Cost Management this month, by service. Do not query Microsoft Graph or add separate estimates.",
     prompt: "Where is our AI money going this month across Microsoft Foundry, GitHub, and Microsoft 365 Copilot and Agent 365?",
   },
 ];
@@ -154,26 +162,31 @@ const connectedAiPrompts = [
   {
     label: "Who uses Copilot most, and for what?",
     badge: "Preview",
+    requiresCopilotCost: true,
     prompt:
-      "Who are our top 5 Copilot users this month, including me? Show one row per user and service: what it is used for, credits this month, spending policy and what remains. Then list my Copilot sessions today.",
+      "Rank our top 5 Copilot users by credits in the last 7 completed UTC days, with dates and usage. Show me separately if outside the top 5. For each user and service show what it is for, month-to-date credits, spending policy and what remains. Then list my Copilot sessions today.",
   },
   {
     label: "Copilot services & agents",
     badge: "Preview",
+    requiresCopilotCost: true,
     prompt:
       "Show the Services & agents view of Copilot cost management for this month, as the Microsoft 365 admin center shows it, with each service's cost at the pay-as-you-go list price.",
   },
   {
     label: "What did my Copilot work cost?",
     badge: "Preview",
+    requiresCopilotCost: true,
     prompt:
       "What did my Copilot work cost today? List my sessions with their times and credits and my credits per service at the pay-as-you-go list price, then my credits this month under my spending policy and what Azure has billed so far.",
   },
   {
     label: "Copilot user and VM spend",
     badge: "Preview",
+    requiresCopilotCost: true,
+    azureOnlyPrompt: "Show only the 5 most expensive Azure VMs by actual cost this month. Do not query Microsoft Graph.",
     prompt:
-      "Show our top 5 Copilot users this month, including me, next to our 5 most expensive Azure VMs this month, in one table with each figure's unit, and say how much of our Copilot credit balance is left.",
+      "Rank the top 5 Copilot users by credits in the last 7 completed UTC days. Show the dates, my use separately if outside the top 5, and month-to-date balances separately from rank. Compare with our 5 most expensive Azure VMs this month, in one table with units, and give the remaining tenant credit balance.",
   },
 ];
 // Signed-in prompts, shown first in the third section under its connected
@@ -372,7 +385,7 @@ const maturityCategories = [
       {
         label: "Score Walk maturity",
         prompt:
-          "Score my Walk-level FinOps maturity (0-5 per dimension). Check these using Azure APIs: (1) Reservations & Savings Plans — do I have active reservations or savings plans? How many? (2) Right-sizing — how many Advisor right-sizing/resize recommendations are open? (3) Non-Prod Snoozing — what % of VMs have auto-shutdown schedules? (4) Tag Policy Enforcement — are there Azure Policy assignments for tagging? For each, give a score 0-5 and a one-line reason, then call ReportMaturityScore with level 'walk' and the scores array.",
+          "Score my Walk-level FinOps maturity. Check all six dimensions: commitments (counts, coverage and utilization), right-sizing, dev/test scheduling, tag policy enforcement and compliance, Hybrid Benefit and licensing, and storage lifecycle optimization. Submit one Walk score card with evidence for each dimension, marking inaccessible checks unknown, not zero.",
       },
       // Reservations & savings plans
       {
@@ -494,7 +507,7 @@ const maturityCategories = [
       {
         label: "Score Run maturity",
         prompt:
-          "Score my Run-level FinOps maturity (0-5 per dimension). Check these using Azure APIs: (1) Cost Exports — do any subscriptions have Cost Management exports configured? (2) Management Group Structure — how many management groups exist beyond the root? (3) Chargeback Readiness — what % of spend can be attributed via cost-center or owner tags? For each, give a score 0-5 and a one-line reason, then call ReportMaturityScore with level 'run' and the scores array.",
+          "Score my Run-level FinOps maturity. Check all six dimensions: executive reporting and forecasting, chargeback and showback, unit economics, anomaly detection, allocation and management group governance, and AI/GPU costs. Submit one Run score card with evidence for each dimension, marking inaccessible checks unknown, not zero.",
       },
       // Executive reporting
       {
@@ -577,23 +590,28 @@ const maturityCategories = [
       },
       {
         label: "Copilot credits per user",
+        requiresCopilotCost: true,
+        azureOnlyPrompt: "Show only the costliest Foundry model deployments and agents this month from Azure Cost Management. Do not query Microsoft Graph.",
         prompt:
-          "Who used the most Copilot Credits this month? Show the top 10 users by name with the credits each used this month, which Copilot services the credits went to, and how much of our tenant credit balance is left. Then show which Foundry model deployments and agents cost the most this month.",
+          "Rank the top 10 Copilot users by credits during the last 7 completed UTC days. Show names, dated usage, separate month-to-date service balances and remaining tenant credits. Then show which Foundry model deployments and agents cost the most this month.",
       },
       // The admin center's Consumption views, built from Microsoft Graph with the same names and columns.
       {
         label: "Copilot policies",
+        requiresCopilotCost: true,
         prompt:
           "Show the Policies view of Copilot cost management for this month, as the Microsoft 365 admin center shows it, and say which users and days its figures cover.",
       },
       {
         label: "Copilot users & groups",
+        requiresCopilotCost: true,
         prompt:
           "Show the Users & groups view of Copilot cost management for this month, as the Microsoft 365 admin center shows it, with the groups that used credits.",
       },
       // Proposes a change: nothing is sent unless the user approves the exact request.
       {
         label: "Cap Copilot spend per user",
+        requiresCopilotCost: true,
         prompt:
           "Should we cap Copilot Credits per user? Show our Copilot spending policies with each one's limit for all its users and per user, and the 5 users who used the most Copilot Credits in the daily per-user reports for the last 7 completed days plus me, by name with their credits this month from their user balance. Then propose a monthly per-user limit on the policy that covers all users, with headroom above the highest user's credits this month, as one change I can approve. Show one table: user, credits this month.",
       },

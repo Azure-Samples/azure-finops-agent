@@ -201,17 +201,8 @@
                   class="tools-sidebar-status-dot"
                   :class="{
                     'tools-sidebar-status-dot--live': j.running,
-                    'job-dot--dead':
-                      !j.running &&
-                      (j.lastStatus === 'error' ||
-                        j.lastStatus === 'auth_expired' ||
-                        j.lastStatus === 'action_required'),
-                    'job-dot--alive':
-                      !j.running &&
-                      j.enabled &&
-                      j.lastStatus !== 'error' &&
-                      j.lastStatus !== 'auth_expired' &&
-                      j.lastStatus !== 'action_required',
+                    'job-dot--dead': !j.running && jobNeedsUser(j),
+                    'job-dot--alive': !j.running && j.enabled && !jobNeedsUser(j),
                   }"
                   :title="
                     j.running
@@ -230,15 +221,13 @@
                     <template v-else-if="j.running">
                       <span class="job-time--running">running now…</span>
                     </template>
+                    <template v-else-if="jobOutcomeLabel(j)">
+                      <span class="job-time--dead">Last run: {{ jobOutcomeLabel(j) }}</span>
+                      · {{ j.enabled ? `next ${formatUntil(j.nextRunUtc, nowTick)}` : "paused" }}
+                    </template>
                     <template v-else-if="!j.enabled">
                       <template v-if="j.lastStatus === 'expired'">
                         {{ jobCadenceLabel(j) }} · expired
-                      </template>
-                      <template v-else-if="j.lastStatus === 'error'">
-                        <span class="job-time--dead"
-                          >failed {{ formatAgo(j.lastRunUtc, nowTick) }}</span
-                        >
-                        · paused
                       </template>
                       <template v-else-if="j.lastStatus === 'auth_expired'">
                         <span class="job-time--dead">reconnect Azure</span> ·
@@ -259,12 +248,6 @@
                     <template v-else-if="j.lastStatus === 'auth_expired'">
                       {{ jobCadenceLabel(j) }} ·
                       <span class="job-time--dead">reconnect Azure</span>
-                    </template>
-                    <template v-else-if="j.lastStatus === 'error'">
-                      <span class="job-time--dead"
-                        >failed {{ formatAgo(j.lastRunUtc, nowTick) }}</span
-                      >
-                      · next {{ formatUntil(j.nextRunUtc, nowTick) }}
                     </template>
                     <template v-else-if="j.lastRunUtc">
                       {{ jobCadenceLabel(j) }} · ran
@@ -389,17 +372,17 @@
                   class="maturity-card-stars"
                   :class="{ 'maturity-card-stars--empty': !maturityScores[cat.key] }"
                   :style="{
-                    color: maturityScores[cat.key]
+                    color: maturityOverall(cat.key) >= 0
                       ? starColor(maturityOverall(cat.key))
                       : 'var(--text-muted)',
                   }"
                   :aria-label="
-                    maturityScores[cat.key]
-                      ? `${Math.max(0, Math.min(5, Math.round(maturityOverall(cat.key) || 0)))} out of 5`
+                    maturityOverall(cat.key) >= 0
+                      ? `${maturityOverall(cat.key)} out of 5`
                       : 'Not scored'
                   "
                 >
-                  <template v-if="maturityScores[cat.key]">
+                  <template v-if="maturityOverall(cat.key) >= 0">
                     <AppIcon
                       v-for="(star, starIndex) in maturityStarIcons(
                         maturityOverall(cat.key),
@@ -551,9 +534,10 @@
                     class="sidebar-question"
                     :disabled="streaming || clearing"
                     :title="q.prompt"
-                    @click="sendQuestion(q.prompt)"
+                    @click="choosePrompt(q)"
                   >
                     <span>{{ q.label }}</span>
+                    <span v-if="needsCopilotAccess(q)" class="access-hint">Needs Copilot cost access</span>
                   </button>
                 </div>
               </div>
@@ -682,15 +666,6 @@
         <div class="sidebar-footer">
           <!-- Azure connect/status — always shown when not connected -->
           <div v-if="!azureConnected" class="azure-connect">
-            <!-- Admin approval / consent error banner -->
-            <div v-if="tenantError" class="tenant-error-banner">
-              <AppIcon name="error" size="14" />
-              <span>{{
-                failedTenant
-                  ? "Sign-in to the selected tenant did not finish. Confirm the tenant and account, then try again."
-                  : "Sign-in did not finish. Confirm the account or choose another tenant."
-              }}</span>
-            </div>
             <!-- Saved tenants — hidden -->
             <div v-if="false" class="saved-tenants">
               <span class="saved-tenants-label">Your tenants</span>
@@ -1363,13 +1338,6 @@
           </div>
           <!-- GitHub: a sign-in of its own for GitHub's billing API, shown where the deployment offers it. -->
           <div v-if="gitHubConfigured" class="github-connection">
-            <div
-              v-if="gitHubError && !gitHubConnected"
-              class="tenant-error-banner"
-            >
-              <AppIcon name="error" size="14" />
-              <span>GitHub sign-in did not finish. Try again.</span>
-            </div>
             <button
               v-if="!gitHubConnected"
               class="azure-connect-btn"
@@ -1484,6 +1452,11 @@
                         <span v-if="section.badge" class="starter-badge">{{
                           section.badge
                         }}</span>
+                        <span
+                          v-if="needsCopilotAccess(section.prompts[0])"
+                          :id="`access-${section.key}`"
+                          class="access-hint"
+                        >Needs Copilot cost access</span>
                       </div>
                       <!-- Five questions (phones: the first three, with More
                            showing the rest in place). -->
@@ -1498,7 +1471,8 @@
                         }"
                         :disabled="streaming || clearing"
                         :title="q.prompt"
-                        @click="sendQuestion(q.prompt)"
+                        :aria-describedby="needsCopilotAccess(q) ? `access-${section.key}` : undefined"
+                        @click="choosePrompt(q)"
                       >
                         <span class="starter-question-label">{{ q.label }}</span>
                       </button>
@@ -1607,6 +1581,9 @@
                     class="message-text"
                     v-html="renderContent(msg.content)"
                   ></div>
+                  <p v-if="msg.unfinishedScore" class="assessment-incomplete">
+                    {{ msg.unfinishedScore }} assessment unfinished. No new score was returned.
+                  </p>
                   <div v-if="msg.followUp" class="follow-up-buttons">
                     <button
                       v-for="(a, ai) in msg.followUp.actions &&
@@ -1623,10 +1600,11 @@
                   <!-- Copy any finished answer; turn the latest into a deck or
                        a script. -->
                   <div
-                    v-if="answerCopyable(msg)"
+                    v-if="answerCopyable(msg) || answerEvidence(i)"
                     class="answer-actions"
                   >
                     <button
+                      v-if="answerCopyable(msg)"
                       type="button"
                       class="answer-action"
                       :title="copiedAnswer === i ? 'Copied' : 'Copy this answer'"
@@ -1638,7 +1616,7 @@
                       />
                       <span>{{ copiedAnswer === i ? "Copied" : "Copy" }}</span>
                     </button>
-                    <template v-if="feedbackAvailable">
+                    <template v-if="feedbackAvailable && answerCopyable(msg)">
                       <button
                         v-for="option in ANSWER_RATINGS"
                         :key="option.rating"
@@ -1654,6 +1632,7 @@
                       </button>
                     </template>
                     <button
+                      v-if="answerCopyable(msg)"
                       type="button"
                       class="answer-action"
                       :class="{ 'answer-action--invite': msg.feedback === 'down' }"
@@ -1671,12 +1650,16 @@
                       v-if="answerEvidence(i)"
                       type="button"
                       class="answer-action answer-evidence"
+                      :class="{ 'answer-evidence--notice': answerEvidence(i).summary.coverage || answerEvidence(i).summary.failed }"
                       :title="`Show the ${answerEvidence(i).summary.total} ${answerEvidence(i).summary.total === 1 ? 'call' : 'calls'} behind this answer`"
                       @click="openEvidence(i, $event)"
                     >
                       <AppIcon name="panelRight" size="16" />
-                      <span
-                        >{{ answerEvidence(i).summary.total }}
+                      <span>
+                        <template v-if="answerEvidence(i).summary.coverage">
+                          {{ answerEvidence(i).summary.coverage }} ·
+                        </template>
+                        {{ answerEvidence(i).summary.total }}
                         {{ answerEvidence(i).summary.total === 1 ? "call" : "calls"
                         }}<template v-if="answerEvidence(i).summary.failed">
                           · {{ answerEvidence(i).summary.failed }} failed</template
@@ -1708,120 +1691,14 @@
                       </button>
                     </template>
                   </div>
-                  <div v-if="msg.html" class="html-deck-card">
-                    <div class="html-deck-card-icon">
-                      <AppIcon name="slideshow" size="24" />
-                    </div>
-                    <div class="html-deck-card-body">
-                      <div class="html-deck-card-title">
-                        {{ htmlCardTitle(msg.html.slideCount) }}
-                      </div>
-                      <div class="html-deck-card-meta">
-                        {{ htmlCardMeta(msg.html.slideCount)
-                        }}<span v-if="msg.html.createdAt">
-                          · {{ msg.html.createdAt }}</span
-                        >
-                      </div>
-                    </div>
-                    <div
-                      v-if="!msg.html.expired"
-                      class="html-deck-card-actions"
-                    >
-                      <button
-                        v-if="/\.html$/i.test(msg.html.fileName || '')"
-                        type="button"
-                        class="html-deck-card-btn html-deck-card-btn--preview"
-                        @click="openDeckPreview(msg.html)"
-                      >
-                        Preview
-                      </button>
-                      <a
-                        :href="'/api/download/file/' + msg.html.fileId"
-                        :download="msg.html.fileName"
-                        class="html-deck-card-btn"
-                        >Download</a
-                      >
-                    </div>
-                    <span
-                      v-else
-                      class="artifact-expired"
-                      title="Generated files are kept for 24 hours; ask the agent to regenerate"
-                      >Expired — ask to regenerate</span
-                    >
-                  </div>
-                  <div v-if="msg.script" class="script-inline-block">
-                    <div class="script-header">
-                      <div class="script-header-left">
-                        <AppIcon name="code" size="14" />
-                        <span class="script-filename">{{
-                          msg.script.fileName
-                        }}</span>
-                        <span class="script-meta"
-                          >{{ msg.script.lineCount }} lines &middot;
-                          {{ scriptLanguageLabel(msg.script.language) }}</span
-                        >
-                      </div>
-                      <div class="script-header-actions">
-                        <template v-if="!msg.script.expired">
-                          <button
-                            class="script-copy-btn"
-                            :class="{
-                              'script-copy-btn--copied':
-                                copiedScriptId === msg.script.fileId,
-                            }"
-                            @click="copyScript(msg.script)"
-                            :title="
-                              copiedScriptId === msg.script.fileId
-                                ? 'Copied!'
-                                : 'Copy to clipboard'
-                            "
-                          >
-                            <AppIcon
-                              v-if="copiedScriptId === msg.script.fileId"
-                              name="check"
-                              size="14"
-                            />
-                            <AppIcon
-                              v-else
-                              name="contentCopy"
-                              size="14"
-                            />
-                          </button>
-                          <a
-                            :href="'/api/download/script/' + msg.script.fileId"
-                            class="script-download-btn"
-                            download
-                          >
-                            <AppIcon name="download" size="14" />
-                            Download
-                          </a>
-                        </template>
-                        <span
-                          v-else
-                          class="artifact-expired"
-                          title="Generated files are kept for 30 minutes — ask the agent to regenerate the script"
-                          >Expired — ask to regenerate</span
-                        >
-                      </div>
-                    </div>
-                    <div
-                      class="script-description"
-                      v-if="msg.script.description"
-                    >
-                      {{ msg.script.description }}
-                    </div>
-                    <button
-                      v-if="msg.script.content"
-                      class="script-toggle-btn"
-                      @click="msg.script.expanded = !msg.script.expanded"
-                    >
-                      {{ msg.script.expanded ? "Hide script" : "View script" }}
-                    </button>
-                    <pre
-                      v-if="msg.script.expanded"
-                      class="script-code"
-                    ><code>{{ msg.script.content }}</code></pre>
-                  </div>
+                  <GeneratedFile
+                    v-for="file in msg.artifacts"
+                    :key="file.fileId"
+                    :file="file"
+                    :now="nowTick"
+                    @preview="openDeckPreview"
+                    @download="trackFileAction('download')"
+                  />
                 </div>
               </div>
             </div>
@@ -1860,7 +1737,7 @@
               v-if="activeConsentActions.length"
               class="message-row message-row--system"
             >
-              <div class="system-notice">
+              <div class="system-notice consent-actions">
                 <a
                   v-for="action in activeConsentActions"
                   :key="action.href"
@@ -1948,7 +1825,7 @@
                   </Transition>
                 </div>
                 <div
-                  v-if="streamCharts.length || streamBuffer"
+                  v-if="streamCharts.length || streamBuffer || streamArtifacts.length"
                   class="ai-content"
                 >
                   <div
@@ -1962,6 +1839,14 @@
                     class="message-text"
                     v-html="renderContent(streamBuffer)"
                   ></div>
+                  <GeneratedFile
+                    v-for="file in streamArtifacts"
+                    :key="file.fileId"
+                    :file="file"
+                    :now="nowTick"
+                    @preview="openDeckPreview"
+                    @download="trackFileAction('download')"
+                  />
                 </div>
                 <ActivityIndicator
                   v-if="showStreamActivity"
@@ -1987,108 +1872,60 @@
           <!-- Plain v-show (no Transition): leave animations hang in hidden
                or timer-throttled views, leaving a ghost pill on screen. -->
           <button
-            v-show="!stickToBottom && messages.length > 0"
+            v-show="(answerReady || !stickToBottom) && messages.length > 0"
             class="jump-latest"
             title="Jump to the latest message"
-            @click="forceScrollToBottom(true)"
+            @click="viewLatest"
           >
             <AppIcon name="arrowDownward" size="13" />
-            {{ streaming ? "New activity" : "Latest" }}
+            {{ answerReady ? "Answer ready · View" : streaming ? "New activity" : "Latest" }}
           </button>
         </div>
 
-        <!-- HTML deck (streaming) — compact card -->
-        <div v-if="htmlReady" class="html-deck-card">
-          <div class="html-deck-card-icon">
-            <AppIcon name="slideshow" size="24" />
+        <div
+          v-if="accessCard || tenantError || gitHubError || consentReturn"
+          class="access-notice"
+          :class="{ 'access-notice--error': tenantError || gitHubError }"
+          @keydown.esc="dismissAccess"
+        >
+          <div role="status">
+            <strong v-if="accessCard">{{ accessCard.label }}</strong>
+            <p v-if="gitHubError">GitHub sign-in did not finish. Try again from the navigation menu.</p>
+            <p v-else-if="tenantError && azureConnected">
+              The extra access was not granted. Azure is still connected. Retry under Add scopes or check with your administrator.
+            </p>
+            <p v-else-if="tenantError">
+              Sign-in did not finish. Check your account and tenant, then try Connect Azure in the navigation menu.
+            </p>
+            <p v-else-if="consentReturn">Access is ready. Nothing was sent automatically.</p>
+            <p v-if="accessCard && !copilotCostEnabled">
+              This question needs read access to Microsoft 365 Copilot usage and policies. Your administrator may need to approve.
+            </p>
           </div>
-          <div class="html-deck-card-body">
-            <div class="html-deck-card-title">
-              {{ htmlCardTitle(htmlReady.slideCount) }}
-            </div>
-            <div class="html-deck-card-meta">
-              {{ htmlCardMeta(htmlReady.slideCount)
-              }}<span v-if="htmlReady.createdAt">
-                · {{ htmlReady.createdAt }}</span
-              >
-            </div>
-          </div>
-          <div class="html-deck-card-actions">
-            <button
-              type="button"
-              class="html-deck-card-btn html-deck-card-btn--preview"
-              v-if="/\.html$/i.test(htmlReady.fileName || '')"
-              @click="openDeckPreview(htmlReady)"
-            >
-              Preview
-            </button>
+          <div class="access-actions">
             <a
-              :href="'/api/download/file/' + htmlReady.fileId"
-              :download="htmlReady.fileName"
+              v-if="accessCard && !copilotCostEnabled"
+              :href="consentActionHref('copilotcost')"
               class="html-deck-card-btn"
-              >Download</a
-            >
+              @click="trackConnectClick(consentActionHref('copilotcost'), 'starter', accessCard.label)"
+            >Grant Copilot cost access</a>
+            <button
+              v-if="accessCard?.azureOnlyPrompt && !copilotCostEnabled"
+              type="button"
+              class="follow-up-btn"
+              :disabled="streaming || clearing || !!input.trim()"
+              @click="sendQuestion(accessCard.azureOnlyPrompt)"
+            >Show Azure costs only</button>
+            <button
+              v-if="resumableQuestion"
+              type="button"
+              class="follow-up-btn"
+              :disabled="streaming || clearing || !!input.trim()"
+              @click="reviewAfterConsent"
+            >Review question</button>
+            <button type="button" class="answer-action" @click="dismissAccess">Dismiss</button>
           </div>
         </div>
-
-        <!-- Script download (streaming) -->
-        <div v-if="scriptReady" class="script-download-bar">
-          <div class="script-inline-block">
-            <div class="script-header">
-              <div class="script-header-left">
-                <AppIcon name="code" size="14" />
-                <span class="script-filename">{{ scriptReady.fileName }}</span>
-                <span class="script-meta"
-                  >{{ scriptReady.lineCount }} lines &middot;
-                  {{ scriptLanguageLabel(scriptReady.language) }}</span
-                >
-              </div>
-              <div class="script-header-actions">
-                <button
-                  class="script-copy-btn"
-                  :class="{
-                    'script-copy-btn--copied':
-                      copiedScriptId === scriptReady.fileId,
-                  }"
-                  @click="copyScript(scriptReady)"
-                  :title="
-                    copiedScriptId === scriptReady.fileId
-                      ? 'Copied!'
-                      : 'Copy to clipboard'
-                  "
-                >
-                  <AppIcon
-                    v-if="copiedScriptId === scriptReady.fileId"
-                    name="check"
-                    size="14"
-                  />
-                  <AppIcon
-                    v-else
-                    name="contentCopy"
-                    size="14"
-                  />
-                </button>
-                <a
-                  :href="'/api/download/script/' + scriptReady.fileId"
-                  class="script-download-btn"
-                  download
-                >
-                  <AppIcon name="download" size="14" />
-                  Download
-                </a>
-              </div>
-            </div>
-            <div class="script-description" v-if="scriptReady.description">
-              {{ scriptReady.description }}
-            </div>
-            <pre
-              class="script-code"
-            ><code>{{ scriptReady.content }}</code></pre>
-          </div>
-        </div>
-
-        <!-- Mobile auth bar (hidden on desktop, shown on mobile) -->
-        <div class="mobile-auth-bar"></div>
 
         <!-- Drag-drop overlay -->
         <div
@@ -2381,6 +2218,7 @@
                   <span v-if="group.summary.failed" class="st-group-failed"
                     >· {{ group.summary.failed }} failed</span
                   >
+                  <span v-if="group.summary.coverage">· {{ group.summary.coverage }}</span>
                   <span v-if="group.summary.running" class="st-group-live"
                     >· running</span
                   >
@@ -2462,6 +2300,10 @@
                 @click.stop="
                   tc.done && (hoveredTool = hoveredTool === tc ? null : tc)
                 "
+                :role="tc.done ? 'button' : undefined"
+                :tabindex="tc.done ? 0 : undefined"
+                @keydown.enter.prevent="$event.currentTarget.click()"
+                @keydown.space.prevent="$event.currentTarget.click()"
               >
                 <AppIcon
                   v-if="!tc.done"
@@ -2470,9 +2312,15 @@
                   size="16"
                 />
                 <AppIcon
-                  v-else-if="tc.success && !isThrottledTool(tc)"
+                  v-else-if="['complete', 'recovered', 'absent'].includes(tc.coverage.state)"
                   class="st-icon st-icon--ok"
                   name="checkCircle"
+                  size="16"
+                />
+                <AppIcon
+                  v-else-if="!['failed', 'throttled'].includes(tc.coverage.state)"
+                  class="st-icon st-icon--notice"
+                  :name="tc.coverage.state === 'pending' ? 'schedule' : 'error'"
                   size="16"
                 />
                 <AppIcon
@@ -2787,6 +2635,7 @@ import { describeChange } from "../lib/changeSummary.js";
 import { groupChats, withQuestionTitle } from "../lib/chatGroups.js";
 import {
   allowedConsentActions,
+  consentActionHref,
   consentActionKey,
 } from "../lib/consentActions.js";
 import { mapFeatureNames, resolveCountryName } from "../lib/mapNames.js";
@@ -2801,6 +2650,7 @@ import {
 } from "../lib/turnRecovery.js";
 import TurnFailureNotice from "./TurnFailureNotice.vue";
 import FeedbackDialog from "./FeedbackDialog.vue";
+import GeneratedFile from "./GeneratedFile.vue";
 import RequestProgressCard from "./RequestProgressCard.vue";
 import ActivityIndicator from "./ActivityIndicator.vue";
 import AppIcon from "./AppIcon.vue";
@@ -2808,9 +2658,11 @@ import { JOB_TEMPLATES } from "../data/jobTemplates.js";
 import { DECK_PROMPT, SCRIPT_PROMPT } from "../data/answerActions.js";
 import {
   createRequestProgress,
+  coverageLabel,
   describeRequestProgress,
+  summarizeCoverage,
+  toolCoverage,
   toolHttpStatus,
-  toolResultSucceeded,
 } from "../lib/requestProgress.js";
 import {
   allCostsSection,
@@ -2875,6 +2727,7 @@ const activeTools = ref([]);
 // whichever session the user is currently viewing.
 const perSessionToolCalls = reactive(new Map());
 const perSessionCharts = reactive(new Map());
+const perSessionArtifacts = reactive(new Map());
 // Per-session ephemeral "cooling down" ghost rows. NOT persisted into
 // messages/IndexedDB — they vanish at stream end. Each entry:
 // { _uid, _isCooler:true, tool, url, attempt, wait, status, ts, expanded, _timer }
@@ -2884,6 +2737,9 @@ const streamToolCalls = computed(
 );
 const streamCharts = computed(
   () => perSessionCharts.get(currentSessionId.value || "__pending__") || [],
+);
+const streamArtifacts = computed(
+  () => perSessionArtifacts.get(currentSessionId.value || "__pending__") || [],
 );
 const streamCoolers = computed(
   () => perSessionCoolers.get(currentSessionId.value || "__pending__") || [],
@@ -2898,8 +2754,6 @@ const MAX_THINKING_CHARS = 60000;
 // True while answer text is the newest stream event, so the activity row
 // steps aside for the text and returns when the model goes back to tools.
 const streamWriting = ref(false);
-const htmlReady = ref(null);
-const scriptReady = ref(null);
 const deckPreview = ref(null);
 const deckPreviewHtml = ref("");
 const deckPreviewLoading = ref(false);
@@ -3354,8 +3208,8 @@ function onWindowFocus() {
 //   transcript via the tail-match poller.
 //
 // True if an assistant message actually carries a delivered answer — text, a
-// chart, a generated deck/script, or completed tool calls. A bare "Connection
-// lost" placeholder (severed stream) does NOT count, so recovery still fires
+// chart or a generated deck/script. A bare "Connection lost" placeholder
+// (severed stream) does NOT count, so recovery still fires
 // for it. Used to decide whether a returning tab is still waiting on an answer
 // or already has one.
 function assistantTurnHasOutput(m) {
@@ -3365,9 +3219,9 @@ function assistantTurnHasOutput(m) {
   return !!(
     text.trim() ||
     (m.charts && m.charts.length) ||
+    m.artifacts?.length ||
     m.html ||
-    m.script ||
-    (m.toolCalls && m.toolCalls.length)
+    m.script
   );
 }
 
@@ -3453,12 +3307,10 @@ async function fetchPersistedTail(sid, normPrompt) {
     let ansLen = 0;
     let answered = false;
     for (let i = lastUserIdx + 1; i < msgs.length; i++) {
-      if (msgs[i].role === "assistant") {
-        const c = String(msgs[i].content || "").trim();
-        if (c) {
-          answered = true;
-          ansLen += c.length;
-        }
+      if (assistantTurnHasOutput(msgs[i])) {
+        answered = true;
+        ansLen += String(msgs[i].content || "").trim().length;
+        ansLen += (msgs[i].artifacts?.length || 0) + (msgs[i].charts?.length || 0);
       }
     }
     return {
@@ -3784,7 +3636,7 @@ function ensureStoppedMarker(promptText) {
 // Returns true once recovered; false on timeout/abandon. ALWAYS leaves at most
 // one banner behind and clears it on every exit path — an orphaned/duplicated
 // "Reconnecting…" banner that never converges was the bug this guards against.
-async function tryRecoverPersistedAnswer(sid, promptText) {
+async function tryRecoverPersistedAnswer(sid, promptText, streamId = "") {
   if (!sid || sid === "__pending__") return false;
   // No specific in-flight turn to recover (empty/new conversation) — never show
   // the "⏳ Reconnecting…" notice or start the poller for nothing.
@@ -3860,10 +3712,12 @@ async function tryRecoverPersistedAnswer(sid, promptText) {
         return false;
       }
       if (tail && tail.matched && tail.answered) {
-        await reloadSessionTranscript(sid);
+        if (!isVisible() || streaming.value) return false;
+        if (!(await reloadSessionTranscript(sid, true))) return false;
         recovered = true;
         window.__trackAppInsightsEvent?.("chat.stream.recovered", {
           sessionId: sid,
+          streamId,
           polled: String(bannerShown),
         });
         // Refinement: the persisted text may still be mid-turn narration. Keep
@@ -3879,7 +3733,7 @@ async function tryRecoverPersistedAnswer(sid, promptText) {
           if (t2.ansLen !== lastLen) {
             lastLen = t2.ansLen;
             stable = 0;
-            await reloadSessionTranscript(sid);
+            await reloadSessionTranscript(sid, true);
           } else {
             stable++;
           }
@@ -3946,6 +3800,7 @@ async function tryRecoverPersistedAnswer(sid, promptText) {
         ];
         window.__trackAppInsightsEvent?.("chat.stream.recoverTimeout", {
           sessionId: sid,
+          streamId,
         });
         checkAzureStatus();
         loadSessions();
@@ -4210,11 +4065,24 @@ const copilotChangesEnabled = ref(false);
 const tenantId = ref("");
 const tenantBoxOpen = ref(false);
 const tenantInvalid = ref(false);
-const failedTenant = ref("");
 const availableTenants = ref([]);
 const currentTenantId = ref("");
 const showTenantSwitcher = ref(false);
 const tenantError = ref(false);
+const accessCard = ref(null);
+const consentReturn = ref(null);
+const consentStorageKey = "finops_consent_attempt";
+let consentAttempt = null;
+let returningBaseSignIn = false;
+let reviewedConsent = null;
+const answerReady = ref(false);
+function viewLatest() {
+  if (answerReady.value) window.__trackAppInsightsEvent?.("chat.answer.view", {
+    sessionId: currentSessionId.value || "",
+  });
+  answerReady.value = false;
+  forceScrollToBottom(true);
+}
 const subscriptionsOpen = ref(false);
 const clearing = ref(false);
 
@@ -4380,8 +4248,11 @@ function autosizeJobPrompt() {
   el.style.height = "auto";
   el.style.height = el.scrollHeight + 2 + "px";
 }
+const jobOutcomeLabel = (j) => ({
+  failed: "failed", error: "failed", blocked: "blocked", partial: "partial",
+})[j.lastStatus];
 const jobNeedsUser = (j) =>
-  j.lastStatus === "error" ||
+  !!jobOutcomeLabel(j) ||
   j.lastStatus === "auth_expired" ||
   j.lastStatus === "action_required";
 // Display order for a long list: running first, then anything failing (needs
@@ -4776,6 +4647,7 @@ function askJobQuick(kind) {
 
 async function newSession() {
   if (clearing.value) return null;
+  dismissAccess();
   const previousSessionId = currentSessionId.value;
   viewEpoch++;
   // Note: we do NOT abort an in-flight stream here. If another session is
@@ -4801,8 +4673,6 @@ async function newSession() {
   perSessionToolCalls.delete("__pending__");
   perSessionCharts.delete("__pending__");
   perSessionCoolers.delete("__pending__");
-  scriptReady.value = null;
-  htmlReady.value = null;
   await clearAttachments(false);
   activeTools.value = [];
   hoveredTool.value = null;
@@ -4871,6 +4741,7 @@ async function selectSession(sessionId) {
 }
 
 async function selectSidebarSession(sessionId) {
+  dismissAccess();
   const selected = await selectSession(sessionId);
   if (selected && compactLayout.value) mobileSidebarOpen.value = false;
   return selected;
@@ -4880,7 +4751,10 @@ async function selectSidebarSession(sessionId) {
 // (messages, tool calls, charts, maturity scores). Unlike selectSession this
 // does NOT guard against the already-current session — the background-tab
 // recovery path reloads the CURRENTLY-active session after a severed stream.
-async function reloadSessionTranscript(sessionId) {
+async function reloadSessionTranscript(sessionId, recovering = false) {
+  const epoch = viewEpoch;
+  const stillCurrent = () => epoch === viewEpoch &&
+    (!currentSessionId.value || sessionId === currentSessionId.value);
   // Fetch the persisted transcript from the server and replay it so the user
   // sees their actual past messages and tool calls — not a placeholder.
   // Wipe transient view-scoped UI refs (intent ticker, partial text buffer,
@@ -4897,14 +4771,14 @@ async function reloadSessionTranscript(sessionId) {
   clearNotice();
   activeTools.value = [];
   hoveredTool.value = null;
-  scriptReady.value = null;
-  htmlReady.value = null;
   try {
     const res = await fetch(
       `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
     );
+    if (!stillCurrent()) return false;
     if (res.ok) {
       const j = await res.json();
+      if (!stillCurrent() || (recovering && streaming.value)) return false;
       sessionChanges.set(sessionId, []);
       for (const change of j.pendingChanges || [])
         rememberChange(sessionId, change);
@@ -4942,15 +4816,17 @@ async function reloadSessionTranscript(sessionId) {
             args: tc.args || "",
             result: tc.result || null,
             error: tc.error || null,
-            success: toolResultSucceeded(tc.success, tc.result),
+            coverage: toolCoverage(tc),
             intent: tc.intent || "",
             durationMs: Number.isFinite(tc.durationMs) ? tc.durationMs : null,
             done: true,
             expanded: false,
           })),
           charts: m.charts || [],
-          html: m.html || null,
-          script: m.script ? { ...m.script, expanded: false } : null,
+          artifacts: m.artifacts ?? [
+            ...(m.html ? [{ ...m.html, type: "html_ready" }] : []),
+            ...(m.script ? [{ ...m.script, type: "script_ready" }] : []),
+          ],
           feedback:
             m.role === "assistant" && (m.feedback === "up" || m.feedback === "down")
               ? m.feedback
@@ -4994,8 +4870,7 @@ async function reloadSessionTranscript(sessionId) {
           m.role === "assistant" &&
           !(m.content || "").trim() &&
           !(m.charts || []).length &&
-          !m.html &&
-          !m.script &&
+          !m.artifacts.length &&
           (!(m.toolCalls || []).length ||
             markerForTurn(sessionId, restored[i - 1], restored, i - 1) ===
               STOPPED_MARKER_TEXT)
@@ -5028,9 +4903,13 @@ async function reloadSessionTranscript(sessionId) {
       maturityScores.walk = null;
       maturityScores.run = null;
       maturityScores.playbook = null;
+      let requestedLevel = null;
       for (const m of restored) {
+        if (m.role === "user") requestedLevel = requestedScoreLevel(m.content);
+        if (m.role !== "assistant") continue;
+        let returnedLevel = null;
         for (const tc of m.toolCalls || []) {
-          if (tc.tool !== "ReportMaturityScore") continue;
+          if (tc.tool !== "ReportMaturityScore" || tc.coverage.state !== "complete") continue;
           let level = null;
           let scoresJson = null;
           // Prefer the SSE marker baked into the tool result.
@@ -5046,14 +4925,6 @@ async function reloadSessionTranscript(sessionId) {
               level = rest.slice(0, idx).toLowerCase();
               scoresJson = rest.slice(idx + 1);
             }
-          } else if (tc.args) {
-            // Fallback: parse the tool args (level + scores).
-            try {
-              const a =
-                typeof tc.args === "string" ? JSON.parse(tc.args) : tc.args;
-              level = (a.level || "").toLowerCase();
-              scoresJson = a.scores;
-            } catch {}
           }
           if (
             level &&
@@ -5065,32 +4936,45 @@ async function reloadSessionTranscript(sessionId) {
                 typeof scoresJson === "string"
                   ? JSON.parse(scoresJson)
                   : scoresJson;
-              if (Array.isArray(arr)) maturityScores[level] = arr;
-            } catch {}
+              if (Array.isArray(arr) && arr.length) {
+                maturityScores[level] = arr;
+                returnedLevel = level;
+              }
+            } catch {
+              setNotice("info", "The saved score could not be read.");
+            }
           }
         }
+        if (m.content && requestedLevel && requestedLevel !== returnedLevel)
+          m.unfinishedScore = requestedLevel;
       }
     } else {
       // Transcript fetch failed — empty view + a transient notice (NOT a
       // message: it must never stick above real content).
-      messages.value = [];
+      if (!recovering) messages.value = [];
       setNotice("info", "Couldn't load this conversation's history.");
+      return false;
     }
   } catch {
-    messages.value = [];
+    if (!stillCurrent()) return false;
+    if (!recovering) messages.value = [];
     setNotice("info", "Couldn't load this conversation's history.");
+    return false;
   }
 
-  // Land on the newest message — instantly. The messages.length watch
-  // alone missed same-length transcript swaps and smooth-crawled across
-  // long transcripts when switching conversations.
-  forceScrollToBottom();
+  if (recovering) {
+    scrollToBottom();
+    answerReady.value = assistantTurnHasOutput(messages.value.at(-1));
+  } else {
+    forceScrollToBottom();
+  }
 
   // Re-attach: if this session has a turn still running SERVER-side (page was
   // refreshed mid-answer, or the SSE died while the agent kept working), poll
   // until it finishes and then reload the transcript — instead of leaving the
   // user staring at a silent conversation that "doesn't respond".
   attachToServerTurn(sessionId);
+  return true;
 }
 
 // One poller at a time; superseded by any newer session selection.
@@ -5154,7 +5038,7 @@ async function attachToServerTurn(sessionId) {
         clearNotice("working");
         if (currentSessionId.value && currentSessionId.value !== sessionId)
           return;
-        await reloadSessionTranscript(sessionId);
+        await reloadSessionTranscript(sessionId, !isJobRun);
         return;
       }
     }
@@ -5242,6 +5126,7 @@ async function deleteSession(sessionId) {
     sessions.value = sessions.value.filter((s) => s.id !== sessionId);
     perSessionToolCalls.delete(sessionId);
     perSessionCharts.delete(sessionId);
+    perSessionArtifacts.delete(sessionId);
     perSessionCoolers.delete(sessionId);
     sessionConsentActions.delete(sessionId);
     sessionChanges.delete(sessionId);
@@ -5252,8 +5137,6 @@ async function deleteSession(sessionId) {
       currentSessionId.value = null;
       messages.value = [];
       streamFollowUp.value = null;
-      scriptReady.value = null;
-      htmlReady.value = null;
       clearNotice();
       maturityScores.crawl = null;
       maturityScores.walk = null;
@@ -5328,7 +5211,6 @@ async function checkAzureStatus() {
       azureConnected.value = data.connected;
       if (data.connected) {
         sessionStorage.removeItem("authTenant");
-        failedTenant.value = "";
         azureUserEmail.value = data.user?.email || data.user?.name || "";
         azureSubscriptions.value = data.subscriptions || [];
         azureManagementGroups.value = data.managementGroups || [];
@@ -5347,7 +5229,10 @@ async function checkAzureStatus() {
         runAddonsTour();
       }
     }
-  } catch {}
+  } catch {
+    if (consentAttempt && consentAttempt.tier !== "github") tenantError.value = true;
+  }
+  finishConsent("azure");
 }
 
 async function fetchTenants() {
@@ -5384,16 +5269,66 @@ function switchTenant(tid) {
 
 // Content-free: which access the user went to grant and from where (the sidebar or a button in the chat), so the
 // effect of the in-chat Connect Azure button on signed-out cost questions can be measured. The tenant is never sent.
-function trackConnectClick(url, source) {
+function trackConnectClick(url, source, card = null) {
   const target = new URL(url, window.location.origin);
+  const tier = target.pathname === "/auth/github"
+    ? "github"
+    : target.searchParams.get("tier") || "base";
+  // No draft, prompt, attachment or approval crosses a sign-in. A saved question must be reloaded by its owner.
+  sessionStorage.setItem(consentStorageKey, JSON.stringify({
+    tier, source, card, owner: props.user?.id, session: currentSessionId.value,
+    turn: lastUserIndex.value, at: Date.now(),
+  }));
   window.__trackAppInsightsEvent?.("chat.connect.click", {
-    tier:
-      target.pathname === "/auth/github"
-        ? "github"
-        : target.searchParams.get("tier") || "base",
+    tier,
     source,
     sessionId: currentSessionId.value || "",
   });
+}
+
+function dismissAccess() {
+  accessCard.value = null;
+  consentReturn.value = null;
+  tenantError.value = false;
+  gitHubError.value = false;
+}
+
+function finishConsent(provider) {
+  if (!consentAttempt || (consentAttempt.tier === "github") !== (provider === "github")) return;
+  const { tier, source, card, session, turn, owner } = consentAttempt;
+  consentAttempt = null;
+  const usable = tier === "all"
+    ? ["licenses", "chargeback", "loganalytics", "storage", "copilotcost"].every(consentTierGranted)
+    : consentTierGranted(tier);
+  const granted = usable && !tenantError.value && !gitHubError.value;
+  window.__trackAppInsightsEvent?.("chat.connect.return", { tier, source, usable: String(granted) });
+  if (!granted) {
+    if (provider === "github") gitHubError.value = true;
+    else tenantError.value = true;
+  }
+  if (!owner || owner !== props.user?.id || tier === "base") return;
+  if (source === "starter" && azureConnected.value)
+    accessCard.value = navigationPromptGroups.value.flatMap((g) => g.prompts)
+      .find((q) => q.requiresCopilotCost && q.label === card) || null;
+  if (granted && (source === "chat" || accessCard.value))
+    consentReturn.value = { tier, session, turn };
+}
+
+const resumableQuestion = computed(() => {
+  const saved = consentReturn.value;
+  if (!saved || currentJob.value || activeChanges.value.some((c) => c.status === "awaitingApproval")) return "";
+  if (accessCard.value && copilotCostEnabled.value) return accessCard.value.prompt;
+  if (!saved.session || saved.session !== currentSessionId.value || saved.turn !== lastUserIndex.value) return "";
+  return messages.value[saved.turn]?.role === "user" ? messages.value[saved.turn].content : "";
+});
+
+function reviewAfterConsent() {
+  if (!resumableQuestion.value || input.value.trim()) return;
+  input.value = resumableQuestion.value;
+  reviewedConsent = { tier: consentReturn.value.tier, session: currentSessionId.value, question: input.value };
+  window.__trackAppInsightsEvent?.("chat.connect.review", { tier: consentReturn.value.tier });
+  dismissAccess();
+  nextTick(() => inputEl.value?.focus());
 }
 
 function connectAzure() {
@@ -5459,7 +5394,11 @@ async function checkGitHubStatus() {
       reach.push("Enterprises: " + data.enterprises.join(", "));
     gitHubScopes.value = reach.join("\n");
     if (gitHubConnected.value) gitHubError.value = false;
-  } catch {}
+  } catch {
+    if (consentAttempt?.tier === "github") gitHubError.value = true;
+  } finally {
+    finishConsent("github");
+  }
 }
 
 function connectGitHub() {
@@ -5538,6 +5477,9 @@ async function revokeAllPermissions() {
 watch(azureConnected, async (connected, wasConnected) => {
   if (!connected) {
     ++sessionsRefresh;
+    dismissAccess();
+    reviewedConsent = null;
+    sessionConsentActions.clear();
     unlistedSessionIds.clear();
     sessions.value = [];
     currentSessionId.value = null;
@@ -5556,9 +5498,10 @@ watch(azureConnected, async (connected, wasConnected) => {
   // reactive value also hydrates false→true; treating that as a new connection
   // called /api/chat/reset, created an orphan empty session, and replaced the
   // tab's persisted active conversation before restore could run.
-  const returnedFromAuth =
-    !wasConnected && sessionStorage.getItem("authLoading") === "azure";
-  if (returnedFromAuth) await clearMessages();
+  if (!wasConnected && returningBaseSignIn) {
+    returningBaseSignIn = false;
+    await clearMessages();
+  }
   // Hydrate the Conversations sidebar with this user's saved sessions.
   await loadSessions();
 });
@@ -5770,6 +5713,20 @@ onMounted(async () => {
   }, 1200);
   // Restore auth loading state after OAuth redirect (page reload clears ref)
   const pendingAuth = sessionStorage.getItem("authLoading");
+  const savedConsent = sessionStorage.getItem(consentStorageKey);
+  sessionStorage.removeItem(consentStorageKey);
+  if (savedConsent) {
+    try {
+      const attempt = JSON.parse(savedConsent);
+      if (Date.now() - attempt.at < 30 * 60 * 1000 &&
+          (attempt.tier === "all" || consentActionKey(consentActionHref(attempt.tier))) &&
+          ["chat", "sidebar", "starter"].includes(attempt.source))
+        consentAttempt = attempt;
+    } catch {
+      tenantError.value = true;
+    }
+  }
+  returningBaseSignIn = pendingAuth === "azure" && (!consentAttempt || consentAttempt.tier === "base");
   if (pendingAuth) {
     authLoading.value = pendingAuth;
   }
@@ -5782,7 +5739,6 @@ onMounted(async () => {
   const params = new URLSearchParams(window.location.search);
   const azureError = params.get("azure_error");
   if (azureError) {
-    failedTenant.value = tenantId.value;
     tenantError.value = true;
     tenantBoxOpen.value = true;
     window.history.replaceState({}, "", window.location.pathname);
@@ -5859,6 +5815,7 @@ function abortClientStreams(reason = "discard") {
 // anonymous users currentSessionId lives only in JS memory — without this a
 // reload orphans a conversation whose turn is still running server-side.
 watch(currentSessionId, (id) => {
+  answerReady.value = false;
   try {
     if (id) sessionStorage.setItem("finops_last_session", id);
   } catch {}
@@ -5880,11 +5837,10 @@ async function clearMessages() {
   streamFailure.value = null;
   perSessionToolCalls.clear();
   perSessionCharts.clear();
+  perSessionArtifacts.clear();
   streamFollowUp.value = null;
   streamBuffer.value = "";
   resetStreamActivity();
-  scriptReady.value = null;
-  htmlReady.value = null;
   // Reset preserves files bound to the previous conversation. Pending uploads
   // that finish after this point detect their missing uid and delist themselves.
   await clearAttachments(false);
@@ -6010,7 +5966,7 @@ function summarizeToolGroup(calls) {
   }
   return {
     total: real.length,
-    failed: real.filter((tc) => tc.done && !(tc.success && !isThrottledTool(tc))).length,
+    ...summarizeCoverage(real),
     running: real.some((tc) => !tc.done) || real.length < calls.length,
     kinds: [...counts]
       .sort((a, b) => b[1] - a[1])
@@ -6038,7 +5994,7 @@ function toolKind(tc) {
     const source = _query_label({ ...args, url: urls[0] || args?.url || "" }).split(" · ")[0];
     return source === "Web" ? "Web page" : source.startsWith("Batch") ? "Batch" : source;
   }
-  return friendlyToolLabel(tc).split(" · ")[0];
+  return toolNameLabel(tc).split(" · ")[0];
 }
 
 // The newest question's calls are open; a user's choice for any group sticks
@@ -6324,10 +6280,6 @@ function _graph_label(path) {
   return "Microsoft Graph";
 }
 
-function isThrottledTool(tc) {
-  return tc?.done && toolHttpStatus(tc.result) === 429;
-}
-
 // QueryAzure reaches every API; label it by the request's host and path.
 function _query_label(args) {
   let batch = args?.requests;
@@ -6379,15 +6331,15 @@ function friendlyToolLabel(tc) {
   if (tc.cooling && !tc.done) {
     return progressView(tc.cooling).title;
   }
-  // Throttled HTTP calls: the tool itself succeeded (returned a string), but the
-  // body starts with "HTTP 429 …". Show a friendly status instead of the tool name
-  // so the user understands it was rate-limited, not a hard failure.
-  if (isThrottledTool(tc)) {
-    return "Throttled (HTTP 429)";
-  }
+  if (tc.done && tc.coverage?.state && !["complete", "failed"].includes(tc.coverage.state))
+    return `${coverageLabel(tc.coverage)} · ${toolKind(tc)}`;
   const httpStatus = toolHttpStatus(tc.result);
   if (tc.done && httpStatus >= 400)
     return `Request failed (HTTP ${httpStatus})`;
+  return toolNameLabel(tc);
+}
+
+function toolNameLabel(tc) {
   const tool = tc.tool;
   let args = tc.args;
   if (args && typeof args === "string") {
@@ -6457,6 +6409,10 @@ function friendlyToolLabel(tc) {
 // The start page offers the Crawl / Walk / Run scores (signed in) and each
 // section's five questions; signed in, the navigation lists every prompt.
 const SCORE_KEYS = ["crawl", "walk", "run"];
+function requestedScoreLevel(question) {
+  return /\bscore my (crawl|walk|run|playbook)(?:-level)? (?:finops )?maturity\b/i
+    .exec(question || "")?.[1].toLowerCase();
+}
 
 const scoreCategories = computed(() =>
   SCORE_KEYS.map((key) => {
@@ -6745,21 +6701,11 @@ function starColor(score) {
   return "#a19f9d";
 }
 
-// The HTML download card is shared by the slide-deck renderer and the maturity
-// report renderer (both emit the same __HTML_READY__ marker). Decks put a bare
-// number in the count slot (e.g. "7"); the report puts a labelled string (e.g.
-// "3 capabilities"). Detect which and word the card accordingly.
-function htmlCardIsReport(count) {
-  return /[a-zA-Z]/.test(String(count ?? ""));
-}
-function htmlCardTitle(count) {
-  return htmlCardIsReport(count)
-    ? "FinOps report ready"
-    : "FinOps presentation ready";
-}
-function htmlCardMeta(count) {
-  const s = String(count ?? "");
-  return htmlCardIsReport(count) ? s : `${s} slides`;
+function trackFileAction(action) {
+  window.__trackAppInsightsEvent?.("chat.file.action", {
+    sessionId: currentSessionId.value || "",
+    action,
+  });
 }
 
 function buildStaticDeckPreview(html) {
@@ -6817,6 +6763,7 @@ async function openDeckPreview(deck) {
     const html = await response.text();
     if (request !== deckPreviewRequest) return;
     deckPreviewHtml.value = buildStaticDeckPreview(html);
+    trackFileAction("preview");
   } catch (error) {
     if (request !== deckPreviewRequest) return;
     deckPreviewError.value =
@@ -6835,6 +6782,18 @@ function closeDeckPreview() {
 }
 
 // Sidebar categories (FinOps maturity Crawl/Walk/Run/Playbook + Pricing) — see data/sidebarCategories.js
+
+function needsCopilotAccess(question) {
+  return question?.requiresCopilotCost && !copilotCostEnabled.value;
+}
+
+function choosePrompt(question) {
+  if (!needsCopilotAccess(question)) return sendQuestion(question.prompt);
+  dismissAccess();
+  mobileSidebarOpen.value = false;
+  accessCard.value = question;
+  nextTick(() => document.querySelector(".access-actions a")?.focus({ preventScroll: true }));
+}
 
 async function sendQuestion(q) {
   if (streaming.value || clearing.value || !props.user) return;
@@ -8362,33 +8321,6 @@ function requestScript() {
   send();
 }
 
-// Transient "Copied!" feedback on the script copy buttons — keyed by fileId
-// so the checkmark shows on the exact button that was clicked.
-const copiedScriptId = ref(null);
-let copiedResetTimer = null;
-const SCRIPT_LANGUAGE_LABELS = new Map([
-  ["powershell", "PowerShell"],
-  ["bicep", "Bicep"],
-  ["arm", "ARM template"],
-]);
-function scriptLanguageLabel(language) {
-  return SCRIPT_LANGUAGE_LABELS.get(language) || "Bash";
-}
-function copyScript(script) {
-  const content = typeof script === "string" ? script : script?.content || "";
-  const id = (typeof script === "object" && script?.fileId) || "inline";
-  navigator.clipboard
-    .writeText(content)
-    .then(() => {
-      copiedScriptId.value = id;
-      clearTimeout(copiedResetTimer);
-      copiedResetTimer = setTimeout(() => {
-        copiedScriptId.value = null;
-      }, 1500);
-    })
-    .catch(() => {});
-}
-
 async function send() {
   const approval = pendingApproval;
   pendingApproval = null;
@@ -8413,6 +8345,11 @@ async function send() {
   // background.
   const startSessionId = currentSessionId.value;
   if (runningSessions.has(startSessionId || "__pending__")) return;
+  const resumedTier = reviewedConsent?.session === startSessionId && reviewedConsent?.question === prompt
+    ? reviewedConsent.tier : "";
+  reviewedConsent = null;
+  dismissAccess();
+  answerReady.value = false;
 
   // A fresh turn supersedes any transient status pill (resume fallback,
   // busy, working, reconnecting) — the live stream owns the view now.
@@ -8459,6 +8396,7 @@ async function send() {
   const startEpoch = viewEpoch;
   const streamState = {
     sid: streamingId,
+    streamId: crypto.randomUUID(),
     prompt,
     controller: new AbortController(),
     abortReason: null,
@@ -8501,12 +8439,9 @@ async function send() {
   let turnThinking = "";
   let thinkingBreak = false;
   let answerTextStarted = false;
-  // Artifacts produced by THIS stream. Kept stream-local (not in the shared
-  // htmlReady/scriptReady refs) so a deck/script finishing in a background
-  // session can't pop into whichever conversation is currently in view —
-  // the shared refs are only mirrored while this session IS the view.
-  let streamHtml = null;
-  let streamScript = null;
+  const artifacts = [];
+  const requestedLevel = requestedScoreLevel(prompt);
+  let returnedScore = null;
   let streamFollowUpForTurn = null;
   let failureForTurn = null;
 
@@ -8556,6 +8491,7 @@ async function send() {
           if (tail?.matched && tail.answered) {
             window.__trackAppInsightsEvent?.("chat.stream.completedOffStream", {
               sessionId: streamingId,
+              streamId: streamState.streamId,
             });
             streamState.reconcileAbort = true;
             streamAbortController.abort();
@@ -8579,6 +8515,8 @@ async function send() {
   });
   window.__trackAppInsightsEvent?.("chat.stream.start", {
     sessionId: currentSessionId.value || "__pending__",
+    streamId: streamState.streamId,
+    resumedTier,
     model: selectedModel.value || "",
     promptLen: String(prompt.length),
     attachments: String(attachments.value.length + consumedImages.length),
@@ -8671,6 +8609,7 @@ async function send() {
             tool: data.tool,
             durationMs: data.durationMs,
             success: data.success,
+            coverage: data.coverage?.state,
           });
         } else if (data.type === "tool_start") {
           recordTiming({ kind: "event", phase: "tool_start", tool: data.tool });
@@ -8688,6 +8627,7 @@ async function send() {
             recordTiming({ kind: "event", phase: "first_delta" });
             window.__trackAppInsightsEvent?.("chat.stream.firstDelta", {
               sessionId: streamingId,
+              streamId: streamState.streamId,
               ms: String(Math.round(performance.now() - t0)),
             });
           }
@@ -8728,6 +8668,11 @@ async function send() {
             // "__pending__" sentinel (or stale id) to the real id so the
             // pulsing dot follows the right row.
             if (data.id) {
+              window.__trackAppInsightsEvent?.("chat.stream.bound", {
+                sessionId: data.id,
+                streamId: streamState.streamId,
+                requestId: data.requestId || "",
+              });
               if (streamingId !== data.id) {
                 const priorStreamingId = streamingId;
                 runningSessions.delete(streamingId);
@@ -8744,6 +8689,8 @@ async function send() {
                 }
                 perSessionToolCalls.delete(streamingId);
                 perSessionCharts.delete(streamingId);
+                perSessionArtifacts.delete(streamingId);
+                if (artifacts.length) perSessionArtifacts.set(data.id, [...artifacts]);
                 const startedAt = streamStartedAt.get(streamingId);
                 streamStartedAt.delete(streamingId);
                 streamingId = data.id;
@@ -8956,7 +8903,7 @@ async function send() {
               const tc = toolCalls.find((t) => t.id === data.id);
               if (tc) {
                 tc.done = true;
-                tc.success = toolResultSucceeded(data.success, data.result);
+                tc.coverage = toolCoverage(data);
                 tc.durationMs = data.durationMs;
                 tc.result = data.result || null;
                 tc.error = data.error || null;
@@ -9049,37 +8996,17 @@ async function send() {
           }
 
           case "html_ready":
-            streamHtml = {
-              fileId: data.fileId,
-              fileName: data.fileName,
-              slideCount: data.slideCount,
+          case "script_ready":
+            if (artifacts.some((file) => file.fileId === data.fileId)) break;
+            artifacts.push({
+              ...data,
               createdAt: new Date().toLocaleString(undefined, {
                 dateStyle: "medium",
                 timeStyle: "short",
               }),
-            };
-            // Mirror to the shared ref only for the foreground view — see
-            // streamHtml declaration for why.
-            if (isActiveView()) {
-              htmlReady.value = streamHtml;
-              scrollToBottom();
-            }
-            break;
-
-          case "script_ready":
-            streamScript = {
-              fileId: data.fileId,
-              fileName: data.fileName,
-              lineCount: data.lineCount,
-              language: data.language,
-              description: data.description,
-              content: data.content,
-              expanded: false,
-            };
-            if (isActiveView()) {
-              scriptReady.value = streamScript;
-              scrollToBottom();
-            }
+            });
+            perSessionArtifacts.set(streamingId, [...artifacts]);
+            if (isActiveView()) scrollToBottom();
             break;
 
           case "maturity_score":
@@ -9096,11 +9023,14 @@ async function send() {
                   typeof data.scores === "string"
                     ? JSON.parse(data.scores)
                     : data.scores;
-                if (Array.isArray(scores)) {
+                if (Array.isArray(scores) && scores.length) {
+                  returnedScore = level;
                   if (isActiveView()) maturityScores[level] = scores;
                 }
               }
-            } catch {}
+            } catch {
+              if (isActiveView()) setNotice("info", "The score could not be read.");
+            }
             break;
 
           case "follow_up":
@@ -9112,7 +9042,9 @@ async function send() {
 
           case "consent_required": {
             const actions = allowedConsentActions(data.actions);
-            sessionConsentActions.set(streamingId, actions);
+            sessionConsentActions.set(streamingId, allowedConsentActions([
+              ...(sessionConsentActions.get(streamingId) || []), ...actions,
+            ]));
             for (const action of actions)
               markConsentNeeded(consentActionKey(action.href));
             break;
@@ -9166,22 +9098,16 @@ async function send() {
       thinkingOpen: false,
       toolCalls: toolCalls.map((tc) => ({ ...tc, expanded: false })),
       charts: [...charts],
+      artifacts,
+      unfinishedScore: failureForTurn || returnedScore === requestedLevel ? null : requestedLevel,
       followUp: streamFollowUpForTurn ? { ...streamFollowUpForTurn } : null,
     };
-    if (streamHtml) {
-      msgObj.html = { ...streamHtml };
-      if (isActiveView()) htmlReady.value = null;
-    }
-    if (streamScript) {
-      msgObj.script = { ...streamScript };
-      if (isActiveView()) scriptReady.value = null;
-    }
     // Only commit the assistant message into the visible message list if
     // the user is still viewing this stream's session. Otherwise the
     // server has already persisted it and the user will see it via the
     // /messages reload when they navigate back.
     const hasRenderableAnswer =
-      clean.length > 0 || charts.length > 0 || !!streamHtml || !!streamScript;
+      clean.length > 0 || charts.length > 0 || artifacts.length > 0;
     let recoveredEmptyTerminal = false;
     if (
       !hasRenderableAnswer &&
@@ -9196,11 +9122,11 @@ async function send() {
       const tail = await fetchPersistedTail(streamingId, normText(prompt));
       if (tail?.matched && tail.answered) {
         runningSessions.delete(streamingId);
-        await reloadSessionTranscript(streamingId);
-        recoveredEmptyTerminal = true;
-        window.__trackAppInsightsEvent?.("chat.stream.emptyRecovered", {
-          sessionId: streamingId,
-        });
+        recoveredEmptyTerminal = await reloadSessionTranscript(streamingId, true);
+        if (recoveredEmptyTerminal)
+          window.__trackAppInsightsEvent?.("chat.stream.emptyRecovered", {
+            sessionId: streamingId, streamId: streamState.streamId,
+          });
       }
     }
     if (isActiveView()) {
@@ -9227,6 +9153,7 @@ async function send() {
           messages.value.length + 1,
         );
         messages.value.push(msgObj);
+        if (document.hidden && !failureForTurn) answerReady.value = true;
       }
       if (failureForTurn) {
         messages.value.push({
@@ -9240,9 +9167,17 @@ async function send() {
     }
     window.__trackAppInsightsEvent?.("chat.stream.done", {
       sessionId: streamingId,
+      streamId: streamState.streamId,
+      delivery: !isActiveView() ? "switched_away"
+        : wasBusy ? "busy"
+        : failureForTurn ? "error"
+        : recoveredEmptyTerminal ? "recovered"
+        : !hasRenderableAnswer ? "empty"
+        : document.hidden ? "unseen" : "rendered",
       elapsedMs: String(Math.round(performance.now() - t0)),
       answerLen: String(clean.length),
       toolCount: String(toolCalls.length),
+      fileCount: String(artifacts.length),
       committedToView: String(isActiveView()),
       hadDeltas: String(hasDeltas),
       renderable: String(
@@ -9276,21 +9211,23 @@ async function send() {
           : null;
       if (tail?.matched && tail.answered && isActiveView()) {
         runningSessions.delete(streamingId);
-        await reloadSessionTranscript(resolvedSid);
+        await reloadSessionTranscript(resolvedSid, true);
         window.__trackAppInsightsEvent?.("chat.stream.stopRaceRecovered", {
           sessionId: resolvedSid,
+          streamId: streamState.streamId,
         });
       } else if (stopResult?.stopped === true) {
         // The server confirmed the run stopped. Keep any partial
         // text and remember the terminal intent across reloads.
         window.__trackAppInsightsEvent?.("chat.stream.stopped", {
           sessionId: streamingId,
+          streamId: streamState.streamId,
           elapsedMs: String(Math.round(performance.now() - t0)),
           partialLen: String(streamBuffer.value.length),
         });
         markTurnStopped(resolvedSid, prompt);
         if (isActiveView()) {
-          if (streamBuffer.value) {
+          if (streamBuffer.value || artifacts.length) {
             messages.value.push({
               role: "assistant",
               content: streamBuffer.value + "\n\n*(generation stopped)*",
@@ -9298,6 +9235,7 @@ async function send() {
               thinkingOpen: false,
               toolCalls: toolCalls.map((tc) => ({ ...tc, expanded: false })),
               charts: [...charts],
+              artifacts,
             });
           } else {
             messages.value.push({
@@ -9311,7 +9249,7 @@ async function send() {
         // generating or may already have persisted a final answer, so converge
         // through the normal authoritative transcript recovery path.
         runningSessions.delete(streamingId);
-        tryRecoverPersistedAnswer(resolvedSid, prompt);
+        tryRecoverPersistedAnswer(resolvedSid, prompt, streamState.streamId);
       }
     } else if (err.name === "AbortError" && abortReason === "discard") {
       // Clear/logout intentionally discarded this stream. Do not mark it as
@@ -9319,6 +9257,7 @@ async function send() {
     } else if (isActiveView()) {
       window.__trackAppInsightsEvent?.("chat.stream.severed", {
         sessionId: streamingId,
+        streamId: streamState.streamId,
         elapsedMs: String(Math.round(performance.now() - t0)),
         watchdogFired: String(watchdogFired),
         reconcileAbort: String(wasReconcileAbort),
@@ -9339,7 +9278,7 @@ async function send() {
       // composer immediately and a brand-new turn isn't blocked behind a long
       // poll (a mega-turn like "score every region × subscription" persists
       // nothing until the very end, so this can legitimately run for minutes).
-      tryRecoverPersistedAnswer(streamingId, prompt);
+      tryRecoverPersistedAnswer(streamingId, prompt, streamState.streamId);
     }
   } finally {
     completionProbeCancelled = true;
@@ -9377,6 +9316,7 @@ async function send() {
     // viewing a different tab at completion.
     perSessionToolCalls.delete(streamingId);
     perSessionCharts.delete(streamingId);
+    perSessionArtifacts.delete(streamingId);
     // Discard any lingering cooling-down ghosts — they're stream-scoped only.
     const lingering = perSessionCoolers.get(streamingId) || [];
     for (const c of lingering) {
@@ -9391,8 +9331,6 @@ async function send() {
       activeTools.value = [];
       streamFollowUp.value = null;
       resetStreamActivity();
-      scriptReady.value = null;
-      htmlReady.value = null;
       nextTick(() => inputEl.value?.focus());
     }
     // Refresh the Conversations sidebar so the new/updated summary shows up.
@@ -10135,27 +10073,6 @@ async function send() {
 /* ── Azure connect / status (sidebar footer) ──
    Plain rows like the rest of the navigation: no filled boxes, 8px corners,
    a tint only on hover or while a row is open. */
-.tenant-error-banner {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 12px;
-  border-radius: var(--radius);
-  background: var(--danger-soft);
-  border: 1px solid transparent;
-  font-size: var(--text-caption-size);
-  color: var(--danger);
-  line-height: var(--text-caption-line);
-  margin-bottom: 6px;
-}
-.tenant-error-banner svg {
-  flex-shrink: 0;
-  margin-top: 1px;
-}
-.es-tenant-error {
-  max-width: 400px;
-  margin: 0 auto 8px;
-}
 .tenant-input-area {
   margin-bottom: 6px;
 }
@@ -10903,6 +10820,7 @@ async function send() {
   transform: translateX(-50%);
   display: inline-flex;
   align-items: center;
+  white-space: nowrap;
   gap: 6px;
   padding: 6px 14px;
   border: 1px solid var(--border);
@@ -11138,6 +11056,38 @@ async function send() {
   gap: 4px 8px;
   min-width: 0;
 }
+.access-hint {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-size: var(--text-caption-size);
+  line-height: var(--text-caption-line);
+}
+.sidebar-question:has(.access-hint) { flex-wrap: wrap; }
+.access-notice, .assessment-incomplete {
+  padding: 10px 12px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius);
+  font-size: var(--text-label-size);
+  line-height: var(--text-label-line);
+  color: var(--ink);
+}
+.assessment-incomplete { margin-top: 10px; }
+.access-notice {
+  width: min(760px, calc(100% - 24px));
+  margin: 8px auto 0;
+  max-height: 40dvh;
+  overflow-y: auto;
+}
+.access-notice--error { border-color: var(--danger-border); }
+.access-actions, .consent-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.access-actions { margin-top: 8px; }
+.consent-actions { justify-content: center; }
+.access-actions .follow-up-btn { margin: 0; }
 /* Marks a section whose questions are about a feature in preview. */
 .starter-badge {
   display: inline-block;
@@ -11199,7 +11149,7 @@ async function send() {
 }
 /* Side by side, the four sections share their rows, so the headings line up
    and so does each row of cards, whichever of them wraps. */
-@container (min-width: 761px) {
+@container (min-width: 560px) {
   .starter-columns--four .starters-group {
     display: grid;
     grid-row: span 6;
@@ -11207,13 +11157,36 @@ async function send() {
     row-gap: 12px;
   }
 }
-/* Three columns need about 760 px of the chat column, which the side panels or
-   a small window can take: below that the sections stack, centred. */
-@container (max-width: 760px) {
+@container (min-width: 560px) and (max-width: 760px) {
+  .starter-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .starter-question { padding: 8px 12px; }
+  .starters-group { gap: 8px; }
+  .hero-title { margin-bottom: 20px; }
+  .hero-products { margin-bottom: 16px; }
+}
+@container (max-width: 559px) {
   .starter-columns {
     grid-template-columns: minmax(0, 560px);
     justify-content: center;
   }
+  .hero-title {
+    font-size: var(--text-heading-size);
+    line-height: var(--text-heading-line);
+    margin-bottom: 10px;
+  }
+  .hero-products {
+    margin: 0 0 14px;
+    font-size: var(--text-label-size);
+    line-height: var(--text-label-line);
+  }
+  .hero-products-list { gap: 4px 12px; }
+  .hero-product { gap: 4px; }
+  .starters-heading {
+    font-size: var(--text-title-size);
+    line-height: var(--text-title-line);
+  }
+  .starters-group { gap: 8px; }
+  .starter-question { padding: 8px 12px; }
 }
 .es-eyebrow {
   font-size: var(--text-caption-size);
@@ -13487,6 +13460,9 @@ async function send() {
 .st-icon--fail {
   color: var(--danger);
 }
+.st-icon--notice {
+  color: var(--warning);
+}
 @keyframes icon-pop {
   0% {
     transform: scale(0);
@@ -13609,6 +13585,7 @@ async function send() {
 }
 .st-group-meta {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
 }
 .st-group-failed {
@@ -14064,56 +14041,6 @@ async function send() {
   outline: none;
 }
 
-/* ── HTML deck — compact download card ── */
-.html-deck-card {
-  margin-top: 12px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-  width: 100%;
-  max-width: 560px;
-}
-.html-deck-card-icon {
-  flex-shrink: 0;
-  width: 36px;
-  height: 36px;
-  border-radius: var(--radius);
-  background: var(--accent-soft);
-  color: var(--accent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.html-deck-card-icon svg {
-  width: 20px;
-  height: 20px;
-}
-.html-deck-card-body {
-  flex: 1;
-  min-width: 0;
-}
-.html-deck-card-title {
-  font-size: var(--text-label-size);
-  font-weight: 500;
-  color: var(--ink);
-  line-height: var(--text-label-line);
-}
-.html-deck-card-meta {
-  margin-top: 2px;
-  font-size: var(--text-caption-size);
-  line-height: var(--text-caption-line);
-  color: var(--text-muted);
-}
-.html-deck-card-actions {
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
 .html-deck-card-btn {
   flex-shrink: 0;
   display: inline-flex;
@@ -14222,153 +14149,6 @@ async function send() {
   color: #ffb3b3;
 }
 
-/* ── Script inline block ── */
-.script-download-bar {
-  display: flex;
-  justify-content: center;
-  padding: 0 1rem 8px;
-  max-width: 800px;
-  margin: 0 auto;
-  width: 100%;
-}
-.script-inline-block {
-  margin-top: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  overflow: hidden;
-  background: var(--surface);
-  width: 100%;
-}
-.script-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border);
-  gap: 8px;
-}
-.script-header-left {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  overflow: hidden;
-}
-.script-filename {
-  font-size: var(--text-label-size);
-  line-height: var(--text-label-line);
-  font-weight: 500;
-  color: var(--ink);
-  white-space: nowrap;
-}
-.script-meta {
-  font-size: var(--text-caption-size);
-  line-height: var(--text-caption-line);
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.script-header-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.script-copy-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius);
-  background: transparent;
-  border: 1px solid var(--border);
-  color: var(--text-muted);
-  cursor: pointer;
-  transition:
-    background var(--motion-fast),
-    color var(--motion-fast);
-}
-.script-copy-btn:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-.script-copy-btn--copied,
-.script-copy-btn--copied:hover {
-  background: var(--success-soft);
-  color: var(--success);
-}
-.artifact-expired {
-  font-size: var(--text-caption-size);
-  line-height: var(--text-caption-line);
-  color: var(--text-muted);
-  font-style: italic;
-  white-space: nowrap;
-  align-self: center;
-}
-.script-download-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 12px;
-  border-radius: var(--radius);
-  background: var(--accent);
-  color: #fff;
-  font-size: var(--text-caption-size);
-  line-height: var(--text-caption-line);
-  font-weight: 500;
-  text-decoration: none;
-  cursor: pointer;
-  transition: background var(--motion-fast);
-  border: none;
-  white-space: nowrap;
-}
-.script-download-btn:hover {
-  background: var(--accent-hover);
-}
-.script-description {
-  padding: 8px 12px;
-  font-size: var(--text-caption-size);
-  line-height: var(--text-caption-line);
-  color: var(--text-muted);
-  border-bottom: 1px solid var(--border);
-}
-.script-toggle-btn {
-  display: block;
-  width: 100%;
-  padding: 8px 12px;
-  background: transparent;
-  color: var(--ink);
-  border: none;
-  border-bottom: 1px solid var(--border);
-  font: inherit;
-  font-size: var(--text-label-size);
-  line-height: var(--text-label-line);
-  cursor: pointer;
-  text-align: left;
-  transition: background var(--motion-fast);
-}
-.script-toggle-btn:hover {
-  background: var(--hover);
-}
-.script-code {
-  margin: 0;
-  padding: 12px 14px;
-  background: var(--code-bg);
-  color: #d4d4d4;
-  font-size: var(--text-caption-size);
-  font-family: var(--font-mono);
-  line-height: var(--text-caption-line);
-  overflow-x: auto;
-  max-height: 350px;
-  overflow-y: auto;
-  white-space: pre;
-}
-.script-code code {
-  font-family: inherit;
-}
-
 /* ── Follow-up buttons ── */
 .follow-up-buttons {
   display: flex;
@@ -14439,6 +14219,13 @@ async function send() {
 /* After a Poor answer rating the Feedback button asks what went wrong. */
 .answer-action--invite {
   color: var(--accent);
+}
+.answer-evidence--notice {
+  border: 1px solid var(--warning-border);
+  color: var(--ink);
+  text-align: left;
+  white-space: normal;
+  max-width: 100%;
 }
 
 /* Job row "⋯": revealed on hover or focus, always on touch screens. */
@@ -14706,7 +14493,7 @@ async function send() {
     grid-template-columns: 1fr;
   }
   .empty-state {
-    padding: 56px 0 8px;
+    padding: 8px 0;
     justify-content: flex-start;
     flex: 1;
   }

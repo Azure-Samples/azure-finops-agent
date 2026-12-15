@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRequestProgress, describeRequestProgress, toolResultSucceeded } from '../../src/frontend/src/lib/requestProgress.js';
+import { createRequestProgress, describeRequestProgress, summarizeCoverage, toolCoverage, toolResultSucceeded } from '../../src/frontend/src/lib/requestProgress.js';
 
 const now = Date.parse('2026-01-01T00:00:00Z');
 
@@ -145,6 +145,20 @@ test('SDK success cannot hide an explicit tool validation error', () => {
   assert.equal(toolResultSucceeded(true, 'Error: Every line requires a billing unit.'), false);
   assert.equal(toolResultSucceeded(true, '  ERROR: Invalid calculation input.'), false);
   assert.equal(toolResultSucceeded(true, 'Error rates were measured over the requested period.'), true);
+});
+
+test('coverage distinguishes incomplete, accepted, recovered and confirmed-absent calls from failures', () => {
+  const calls = [
+    { success: true, result: 'PARTIAL RESULT: 1 of 2 requests failed; a failed request is unknown, not empty.' },
+    { success: true, result: 'HTTP 202 Accepted\n{}' },
+    { success: true, result: 'HTTP 404 NotFound', coverage: { state: 'absent' } },
+    { success: true, result: 'HTTP 200 OK', coverage: { state: 'recovered' } },
+    { success: true, result: 'HTTP 403 Forbidden' },
+  ].map((item) => ({ done: true, coverage: toolCoverage(item) }));
+  assert.deepEqual(summarizeCoverage(calls), {
+    failed: 1,
+    coverage: 'Partial · 1 of 2 sources unavailable · Pending · Recovered after retry',
+  });
 });
 
 test('ordinary financial JSON with total, failed or results fields stays successful', () => {

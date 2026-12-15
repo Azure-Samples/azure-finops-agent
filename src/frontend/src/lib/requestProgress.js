@@ -116,3 +116,54 @@ export function toolResultSucceeded(sdkSuccess, result) {
   if (sdkSuccess === false || status >= 400) return false;
   return !(typeof result === "string" && /^\s*Error:/i.test(result));
 }
+
+const coverageLabels = {
+  complete: "",
+  partial: "Partial",
+  access_required: "Access required",
+  pending: "Pending",
+  cached: "Cached",
+  not_fresh: "Not fresh",
+  recovered: "Recovered after retry",
+  absent: "Confirmed absent",
+  throttled: "Throttled (HTTP 429)",
+  failed: "Failed",
+};
+
+// Live events and replay carry the same host classification. Older servers sent only SDK success and text.
+export function toolCoverage({ coverage, success, result }) {
+  if (coverage && Object.hasOwn(coverageLabels, coverage.state)) return coverage;
+  if (success == null && result == null) return { state: "pending" };
+  const status = toolHttpStatus(result);
+  if (status === 429) return { state: "throttled" };
+  if (status === 401 && result.includes('"consent_required"')) return { state: "access_required" };
+  if (!toolResultSucceeded(success, result)) return { state: "failed" };
+  if (status === 202) return { state: "pending" };
+  const batch = /^PARTIAL RESULT: (\d+) of (\d+) requests failed/.exec(result);
+  if (batch) return { state: "partial", unavailable: Number(batch[1]), total: Number(batch[2]) };
+  if (/PARTIAL RESULT|"complete"\s*:\s*false|"partial"\s*:\s*true/.test(result))
+    return { state: "partial" };
+  if (/"cacheStatus"\s*:\s*"(?:cached|stale_during_cooldown)"/.test(result))
+    return { state: "cached" };
+  return { state: "complete" };
+}
+
+export function coverageLabel(coverage) {
+  const { state, unavailable, total } = coverage;
+  if (state === "partial" && unavailable > 0 && total >= unavailable)
+    return `Partial · ${unavailable} of ${total} sources unavailable`;
+  return coverageLabels[state];
+}
+
+export function summarizeCoverage(calls) {
+  const labels = new Set();
+  let failed = 0;
+  for (const call of calls) {
+    if (!call.done) continue;
+    const { coverage } = call;
+    if (coverage.state === "failed" || coverage.state === "throttled") failed++;
+    if (!["complete", "failed", "absent"].includes(coverage.state))
+      labels.add(coverageLabel(coverage));
+  }
+  return { failed, coverage: [...labels].join(" · ") };
+}

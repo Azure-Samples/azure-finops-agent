@@ -207,6 +207,69 @@ public sealed class QueryAzureRoutingTests
     }
 
     [Fact]
+    public async Task MissingCopilotConsentReturnsOneActionInsteadOfOneFailurePerDay()
+    {
+        var result = await InvokeAsync(new AIFunctionArguments
+        {
+            ["url"] = string.Join('\n', Enumerable.Range(1, 7).Select(day =>
+                $"https://graph.microsoft.com/beta/copilot/costManagement/usageReports/userUsageRecords?startDate=2026-01-{day:00}&endDate=2026-01-{day + 1:00}")),
+            ["combine"] = "responses.Count()",
+        });
+        Assert.StartsWith("HTTP 401", result);
+        Assert.Single(HttpHelper.ConsentActions(result));
+        Assert.Equal("access_required", EvidenceInspector.Classify("QueryAzure", true, result).State);
+    }
+
+    private const string Detail = "https://graph.microsoft.com/beta/copilot/costManagement/usageReports/userUsageDetails/user";
+
+    [Theory]
+    [InlineData(20, true)]
+    [InlineData(100, true)]
+    [InlineData(100, false)]
+    public async Task CopilotSessionsMergeIntoTheOriginalCollection(int firstCount, bool expanded)
+    {
+        var link = Detail + "/sessions?startDateTime=2026-01-01T00:00:00Z&endDateTime=2026-01-01T09:00:00Z&$skiptoken=a%2Bb";
+        var collection = expanded ? "sessions" : "value";
+        var first = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            [collection] = Enumerable.Range(1, firstCount).Select(i => new { id = $"s{i}" }),
+            [expanded ? "sessions@odata.nextLink" : "@odata.nextLink"] = link,
+            ["consumedQuantity"] = 8,
+        });
+        var result = await PaginateAsync("HTTP 200 OK\n" + first, new Uri(Detail + (expanded ? "?$expand=sessions" : "/sessions")), 10, next =>
+        {
+            Assert.Equal(link, next.AbsoluteUri);
+            return Task.FromResult("HTTP 200 OK\n{\"value\":[{\"id\":\"final\"}]}");
+        });
+        using var body = JsonDocument.Parse(ResponseShaper.SplitPreamble(result).Body);
+        Assert.Equal(firstCount + 1, body.RootElement.GetProperty(collection).GetArrayLength());
+        Assert.Equal(8, body.RootElement.GetProperty("consumedQuantity").GetInt32());
+        Assert.True(body.RootElement.GetProperty("complete").GetBoolean());
+    }
+
+    [Fact]
+    public async Task UnresolvedSessionPagesNeverBecomeCompleteAfterCropping()
+    {
+        var origin = new Uri(Detail + "?$expand=services,sessions");
+        string First(string url) => "HTTP 200 OK\n" + JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["sessions"] = new[] { new { id = "first" } },
+            ["sessions@odata.nextLink"] = url,
+        });
+        var link = Detail + "/sessions?$skiptoken=next";
+        var limited = await PaginateAsync(First(link), origin, 1, _ => throw new InvalidOperationException());
+        var foreign = await PaginateAsync(First("https://example.com/page"), origin, 10, _ => throw new InvalidOperationException());
+        var failed = await PaginateAsync(First(link), origin, 10, _ => throw new TimeoutException());
+        var duplicate = await PaginateAsync(First(link), origin, 10, _ => Task.FromResult("HTTP 200 OK\n{\"value\":[{\"id\":\"first\"}]}"));
+        foreach (var result in new[] { limited, foreign, failed, duplicate })
+        {
+            var cropped = Crop(result, "sessions.Count()", null, CancellationToken.None);
+            Assert.Contains("Query result:\n1", cropped);
+            Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, cropped).State);
+        }
+    }
+
+    [Fact]
     public void GraphRequestsEnableDirectoryAdvancedQueries()
     {
         var headers = AzureQueryTools.GraphHeaders();

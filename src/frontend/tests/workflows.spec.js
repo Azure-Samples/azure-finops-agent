@@ -41,6 +41,7 @@ async function arrange(
           subscriptions: [],
           managementGroups: [],
           apis: [],
+          graphTier: options.graphTier || "",
         },
       });
     }
@@ -977,6 +978,25 @@ test("feedback refusals keep the draft, and only GitHub links are offered", asyn
   expect(errors).toEqual([]);
 });
 
+test("unfinished maturity and non-success job outcomes stay visible", async ({ page }, testInfo) => {
+  const jobs = ["partial", "failed", "blocked"].map((lastStatus, index) => ({
+    id: `job-${index}`, name: `Daily report ${index}`, intervalMinutes: 1440, lastStatus,
+    enabled: index !== 1, lastRunUtc: new Date().toISOString(),
+    nextRunUtc: new Date(Date.now() + 60000).toISOString(),
+  }));
+  const { errors } = await arrange(page, [{ type: "message", content: "One source was missing." }], undefined,
+    { azureConnected: true, jobs });
+  await send(page, "Score my Walk-level FinOps maturity");
+  await expect(page.locator(".assessment-incomplete")).toContainText("assessment unfinished");
+  if (testInfo.project.name === "mobile") await page.locator(".portal-burger").click();
+  for (const job of jobs) {
+    const row = page.locator(".job-row").filter({ hasText: job.name });
+    await expect(row).toContainText(`Last run: ${job.lastStatus}`);
+    await expect(row.locator(".job-dot--alive")).toHaveCount(0);
+  }
+  expect(errors).toEqual([]);
+});
+
 test("a maturity score updates the navigation's level, not the answer", async ({
   page,
 }, testInfo) => {
@@ -1238,6 +1258,84 @@ test("a send that bounces as busy attaches to the running turn", async ({
   );
   await stop.click();
   await expect(stop).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("Copilot access is checked before sending; consent return never resends a question", async ({ page }) => {
+  const options = { azureConnected: true };
+  const { requests, errors } = await arrange(page, [{ type: "message", content: "Azure charges only." }], undefined, options);
+  const starter = page.locator(`#starters-${allCostsSection.key} .starter-question`).first();
+  await expect(starter).toHaveAccessibleDescription("Needs Copilot cost access");
+  await starter.click();
+  const grant = page.getByRole("link", { name: "Grant Copilot cost access" });
+  await expect(grant).toHaveAttribute("href", "/auth/microsoft?tier=copilotcost");
+  expect(requests).toHaveLength(0);
+  await page.route("**/auth/microsoft?tier=copilotcost", (route) =>
+    route.fulfill({ status: 302, headers: { location: "/?azure_error=access_denied" } }));
+  await grant.click();
+  await expect(page.locator(".access-notice")).toContainText("Azure is still connected");
+  await expect(grant).toBeVisible();
+  await page.route("**/auth/microsoft?tier=copilotcost", (route) =>
+    route.fulfill({ status: 302, headers: { location: "/" } }));
+  options.graphTier = "copilotcost";
+  await grant.click();
+  await page.getByRole("button", { name: "Review question" }).click();
+  await expect(page.locator("textarea")).toHaveValue(allCostsSection.prompts[0].prompt);
+  expect(requests).toHaveLength(0);
+  expect(errors).toEqual([]);
+});
+
+test("compact starters fit and the Azure-only option sends just the scoped question", async ({ page }, testInfo) => {
+  const mobile = testInfo.project.name === "mobile";
+  await page.setViewportSize(mobile ? { width: 320, height: 568 } : { width: 1366, height: 768 });
+  const { requests, errors } = await arrange(page, [{ type: "message", content: "Azure charges only." }], undefined, { azureConnected: true });
+  const starter = page.locator(`#starters-${allCostsSection.key} .starter-question`).first();
+  await expect(starter).toBeInViewport({ ratio: 1 });
+  await expect(page.locator("textarea")).toBeInViewport({ ratio: 1 });
+  if (!mobile)
+    await expect.poll(() => page.locator(".starters-group").evaluateAll((els) => new Set(els.map((e) => e.offsetLeft)).size)).toBe(2);
+  await starter.click();
+  await page.getByRole("button", { name: "Show Azure costs only" }).click();
+  await expect(page.getByText("Azure charges only.")).toBeVisible();
+  expect(requests.map((r) => r.prompt)).toEqual([allCostsSection.prompts[0].azureOnlyPrompt]);
+  expect(errors).toEqual([]);
+});
+
+test("partial coverage, access and all report files survive a turn and replay", async ({ page }) => {
+  const files = ["summary.html", "detail.html", "items.xlsx"].map((fileName, index) => ({
+    type: "html_ready", fileId: String(index + 1).repeat(32), fileName, slideCount: "3 rows",
+  }));
+  const result = "PARTIAL RESULT: 1 of 2 requests failed; a failed request is unknown, not empty.";
+  const coverage = { state: "partial", total: 2, unavailable: 1 };
+  const answer = "Results for the available scope.";
+  const history = { messages: [] };
+  const { errors } = await arrange(page, [
+    { type: "tool_start", id: "check", tool: "QueryAzure", args: "{}" },
+    { type: "tool_done", id: "check", tool: "QueryAzure", success: true, result, coverage },
+    ...["copilotcost", "loganalytics", "loganalytics"].map((tier) => ({
+      type: "consent_required", actions: [{ href: `/auth/microsoft?tier=${tier}` }],
+    })),
+    ...files, files[2], { type: "message", content: answer },
+  ], history, { azureConnected: true });
+  await send(page, "Create reports");
+  const badge = page.locator(".answer-evidence");
+  await expect(badge).toContainText("Partial · 1 of 2 sources unavailable");
+  await expect(page.locator(".system-notice a")).toHaveCount(2);
+  await expect(page.locator("a[download]")).toHaveCount(3);
+  await expect(page.locator(".html-deck-card-btn--preview")).toHaveCount(2);
+  await badge.click();
+  await expect(page.locator(".st-icon--notice")).toBeVisible();
+  await expect(page.locator(".st-icon--ok")).toHaveCount(0);
+  history.messages = [
+    { role: "user", content: "Create reports" },
+    { role: "assistant", content: answer, toolCalls: [{ id: "check", name: "QueryAzure", result, coverage, success: true }],
+      artifacts: [files[0], { ...files[1], expired: true }, files[2]], html: files[2] },
+  ];
+  await page.reload();
+  await expect(badge).toContainText("Partial · 1 of 2 sources unavailable");
+  await expect(page.locator("a[download]")).toHaveCount(2);
+  await expect(page.locator(".artifact-expired")).toHaveCount(1);
+  await expect(page.locator(".html-deck-card-btn--preview")).toHaveCount(1);
   expect(errors).toEqual([]);
 });
 
@@ -1796,6 +1894,26 @@ async function startActivityTurn(page, prompt = "Why did my costs rise?") {
 
 const emitActivity = (page, data) =>
   page.evaluate((event) => window.__activity.emit(event), data);
+
+test("an answer finished in a hidden tab is offered once without resending", async ({ page }) => {
+  const { errors } = await arrangeActivityStream(page);
+  await startActivityTurn(page);
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.__activity.finish("Saved answer.");
+  });
+  await expect(page.locator(".action-btn--stop")).toHaveCount(0);
+  await page.evaluate(() => {
+    delete document.hidden;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const ready = page.getByRole("button", { name: "Answer ready · View" });
+  await ready.click();
+  await expect(ready).toHaveCount(0);
+  await expect(page.getByText("Saved answer.", { exact: true })).toHaveCount(1);
+  expect(errors).toEqual([]);
+});
 
 test("activity row narrates tools and reasoning, then gives way to the answer", async ({
   page,

@@ -109,5 +109,8 @@ public sealed class ThinToolBoundaryTests
         Assert.Null(ScoreTools.NormalizeScores("""{"id":"tagging"}"""));
         Assert.Null(ScoreTools.NormalizeScores(
             """[{"id":"tagging","label":"Tagging","status":"observed","evidenceCoverage":"partial","score":0,"detail":"One scope checked"}]"""));
+        Assert.Null(ScoreTools.NormalizeScores(item, ["tagging", "budgets"]));
+        Assert.Null(ScoreTools.NormalizeScores(item.Replace("observed", "unknown").Replace("complete", "partial")));
+        Assert.NotNull(ScoreTools.NormalizeScores(item.Replace("observed", "unknown").Replace("complete", "none").Replace(":3", ":null"), ["tagging"]));
     }
 }

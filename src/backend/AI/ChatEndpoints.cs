@@ -642,7 +642,7 @@ public static class ChatEndpoints
                 // Emit the active sessionId as the first SSE event so the frontend
                 // can highlight it in the Conversations sidebar and include it in
                 // subsequent requests.
-                await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(new { type = "session", id = activeSessionId })}\n\n");
+                await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(new { type = "session", id = activeSessionId, requestId = turnState.RequestId })}\n\n");
                 await ctx.Response.Body.FlushAsync();
 
                 // Flush buffered timing phases (token refresh + session acquire)
@@ -1104,9 +1104,10 @@ public static class ChatEndpoints
                 new KeyValuePair<string, object?>("tool", toolName),
                 new KeyValuePair<string, object?>("user", userLogin));
 
-        var sseData = JsonSerializer.Serialize(new { type = "tool_done", tool = toolName, id = toolId, success = toolDone.Success, durationMs, result = resultText, error = errorText });
-        logger.LogInformation("Tool done: {Tool} id={ToolId} success={Success} durationMs={Duration} resultLen={ResultLen}",
-            toolName, toolId, toolDone.Success, durationMs, resultText?.Length ?? 0);
+        var coverage = toolDone.CoverageFor(toolName);
+        var sseData = JsonSerializer.Serialize(new { type = "tool_done", tool = toolName, id = toolId, success = toolDone.Success, coverage, durationMs, result = resultText, error = errorText }, JsonSerializerOptions.Web);
+        logger.LogInformation("Tool done: {Tool} id={ToolId} success={Success} coverage={Coverage} durationMs={Duration} resultLen={ResultLen}",
+            toolName, toolId, toolDone.Success, coverage.State, durationMs, resultText?.Length ?? 0);
 
         var consentActions = HttpHelper.ConsentActions(resultText);
         if (consentActions.Length > 0)
@@ -1146,58 +1147,11 @@ public static class ChatEndpoints
             catch (Exception ex) { logger.LogWarning(ex, "Failed to emit __CHART__ marker"); }
         }
 
-        if (toolDone.Success && resultText is not null && resultText.Contains("__HTML_READY__:"))
+        if (toolDone.Success && ArtifactStore.Default.ReadyFile(resultText, userId) is { } file)
         {
-            try
-            {
-                foreach (var line in resultText.Split('\n'))
-                {
-                    var trimmed = line.Trim();
-                    if (trimmed.StartsWith("__HTML_READY__:"))
-                    {
-                        var parts = trimmed["__HTML_READY__:".Length..].Split(':', 3);
-                        if (parts.Length >= 2)
-                        {
-                            var htmlPayload = JsonSerializer.Serialize(new { type = "html_ready", fileId = parts[0], fileName = parts[1], slideCount = parts.Length > 2 ? parts[2] : "" });
-                            await emit(sseData);
-                            await emit(htmlPayload);
-                            return null;
-                        }
-                        break;
-                    }
-                }
-            }
-            catch (Exception ex) when (IsClientDisconnect(ex)) { /* SSE client gone */ }
-            catch (Exception ex) { logger.LogWarning(ex, "Failed to emit __HTML_READY__ marker"); }
-        }
-
-        if (toolDone.Success && resultText is not null && resultText.Contains("__SCRIPT_READY__:"))
-        {
-            try
-            {
-                foreach (var line in resultText.Split('\n'))
-                {
-                    var trimmed = line.Trim();
-                    if (trimmed.StartsWith("__SCRIPT_READY__:"))
-                    {
-                        var parts = trimmed["__SCRIPT_READY__:".Length..].Split(':', 5);
-                        if (parts.Length >= 4)
-                        {
-                            var scriptFileId = parts[0];
-                            var scriptContent = "";
-                            if (ArtifactStore.Default.Find(scriptFileId, userId) is { } scriptEntry)
-                                scriptContent = File.ReadAllText(scriptEntry.Path);
-                            var scriptPayload = JsonSerializer.Serialize(new { type = "script_ready", fileId = parts[0], fileName = parts[1], lineCount = parts[2], language = parts[3], description = parts.Length > 4 ? parts[4] : "", content = scriptContent });
-                            await emit(sseData);
-                            await emit(scriptPayload);
-                            return null;
-                        }
-                        break;
-                    }
-                }
-            }
-            catch (Exception ex) when (IsClientDisconnect(ex)) { /* SSE client gone */ }
-            catch (Exception ex) { logger.LogWarning(ex, "Failed to emit __SCRIPT_READY__ marker"); }
+            await emit(sseData);
+            await emit(JsonSerializer.Serialize(file.Payload));
+            return null;
         }
 
         if (toolDone.Success && resultText is not null && resultText.Contains("__MATURITY_SCORE__:"))

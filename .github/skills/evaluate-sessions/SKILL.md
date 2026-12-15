@@ -23,6 +23,8 @@ python .github/skills/evaluate-sessions/scripts/export_sessions.py --out <sessio
 
 One JSON record per conversation of the last 30 days (`--days`, `--latest N`), with, per turn: the user's own words and the context the host injected, each tool call with its arguments, success, duration, error and a result excerpt, the answers and visible outputs, approval prompts, errors, the turn status, agent timing and tokens, whether the browser rendered the answer live, and the user's 👍/👎. The script reads the turn records as one zip, the transcripts through Kudu and the telemetry with four Log Analytics queries; all reads are GET-only or queries.
 
+Use `coverage.state` rather than the SDK success flag for tool results. `partialToolCalls` is distinct from `failedToolCalls`. New browser events link the stream to the server request through `chat.stream.bound`; older turns use the timestamp fallback. A recovered or unseen reply is not evidence of a failed turn.
+
 It leaves out, and counts in `summary.json`:
 
 - the maintainer's own use: conversations whose browser telemetry came from Denmark, plus that browser's and that owner's other conversations (`--exclude-country`, repeatable; `--no-country-filter` keeps all). Server requests only see the App Service region, so the country comes from the browser's own telemetry; a conversation whose browser blocked telemetry is kept without `clientCountries`;

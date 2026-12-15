@@ -28,7 +28,7 @@ public sealed class AgentConversation : IAsyncDisposable
     private readonly object _handlersLock = new();
     private readonly List<Func<AgentEvent, Task>> _handlers = [];
     private readonly SemaphoreSlim _publish = new(1, 1);
-    private readonly ConcurrentDictionary<string, byte> _startedCalls = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _startedCalls = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _completedCalls = new(StringComparer.Ordinal);
     private Meta _meta;
     private CancellationTokenSource? _run;
@@ -369,13 +369,17 @@ public sealed class AgentConversation : IAsyncDisposable
     }
 
     internal Task ToolStartedAsync(string callId, string toolName, string? arguments) =>
-        _startedCalls.TryAdd(callId, 0) ? PublishAsync(new ToolStartEvent(callId, toolName, arguments)) : Task.CompletedTask;
+        _startedCalls.TryAdd(callId, toolName) ? PublishAsync(new ToolStartEvent(callId, toolName, arguments)) : Task.CompletedTask;
 
-    internal Task ToolCompletedAsync(string callId, bool success, string? result, string? error) =>
-        _completedCalls.TryAdd(callId, 0)
-            ? PublishAsync(new ToolCompleteEvent(callId, success, result, error,
-                ToolExecutionContext.Current?.ToolDurations.TryGetValue(callId, out var ms) == true ? ms : null))
-            : Task.CompletedTask;
+    internal Task ToolCompletedAsync(string callId, bool success, string? result, string? error)
+    {
+        if (!_completedCalls.TryAdd(callId, 0)) return Task.CompletedTask;
+        var context = ToolExecutionContext.Current;
+        var coverage = Tools.EvidenceInspector.Classify(_startedCalls.GetValueOrDefault(callId, "unknown"),
+            success, result ?? error ?? "", context?.RetriedCalls.ContainsKey(callId) == true);
+        return PublishAsync(new ToolCompleteEvent(callId, success, result, error,
+            context?.ToolDurations.TryGetValue(callId, out var ms) == true ? ms : null, coverage));
+    }
 
     // A hosted web_search item starts before the service fills in its action, so the query, opened page
     // or in-page find is known only from the completed item carried by the result.

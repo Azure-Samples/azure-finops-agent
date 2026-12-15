@@ -49,7 +49,18 @@ public sealed record UsageEvent(long? InputTokens, long? OutputTokens, string? F
 
 public sealed record ToolStartEvent(string CallId, string ToolName, string? Arguments) : AgentEvent;
 
-public sealed record ToolCompleteEvent(string CallId, bool Success, string? Result, string? Error, long? DurationMs = null) : AgentEvent;
+public sealed record ToolCoverage(string State, bool Fresh = true, bool Partial = false, int? Unavailable = null, int? Total = null)
+{
+    internal bool Successful => State is "complete" or "partial" or "cached" or "not_fresh" or "pending" or "absent" or "recovered";
+}
+
+public sealed record ToolCompleteEvent(string CallId, bool Success, string? Result, string? Error, long? DurationMs = null,
+    ToolCoverage? Coverage = null) : AgentEvent
+{
+    // Transcripts written before coverage was recorded still have the original result.
+    internal ToolCoverage CoverageFor(string tool) =>
+        Coverage ?? Tools.EvidenceInspector.Classify(tool, Success, Result ?? Error ?? "");
+}
 
 /// <summary>Agent Framework paused the turn until the user approves or rejects this exact tool call.</summary>
 public sealed record ApprovalRequestEvent(string RequestId, string ToolName, string? Arguments) : AgentEvent;
