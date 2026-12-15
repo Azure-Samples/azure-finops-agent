@@ -50,6 +50,10 @@ updates:
     labels: [dependencies, ci]
     cooldown:
       default-days: 7
+    groups:
+      # init and analyze must run the same release: bumped in separate pull requests, each failed CodeQL.
+      codeql:
+        patterns: ["github/codeql-action*"]
 
   - package-ecosystem: docker
     directory: /src
