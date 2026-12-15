@@ -176,11 +176,17 @@ public sealed class SessionQualityGuidanceTests
     [InlineData("A failed read's _access note says which role or permission grants that access and how the user gets it")]
     // A VM that cost USD 363 in a month was promised USD 309 a month from a 730-hour retail difference.
     [InlineData("A saving on an existing resource follows the hours it actually ran")]
-    [InlineData("saves that actual cost times (1 - new rate / current rate)")]
-    // The re-price eval's expectation is the VM's whole actual cost times the rate ratio; answers that re-priced only the
-    // compute meter (USD 2.77 of USD 12.39) failed it twice (quality report, 10 November 2026).
-    [InlineData("that actual cost is the resource's whole cost in the period read, every meter billed to it, never only the meter whose rate was compared")]
-    [InlineData("a difference over 730 hours is only the ceiling for a resource that ran all month")]
+    [InlineData("saves the actual cost of the meter whose rate changes times (1 - new rate / current rate)")]
+    // Until 15 December 2026 the rule and the re-price eval's expectation priced the saving on the VM's whole cost,
+    // because answers that re-priced only the compute meter (USD 2.77 of USD 12.39) had failed that expectation twice
+    // (quality report, 10 November 2026). The rest of that cost was Microsoft Defender for Cloud, which a move to
+    // another region does not change, so the saving exceeded the answer's own 730-hour ceiling, and the eval failed
+    // again on 7 and 14 December.
+    [InlineData("never the resource's whole cost: other charges billed to the same resource, such as Microsoft Defender for Cloud, software or data transfer, do not follow that rate")]
+    [InlineData("group that cost query by ResourceId and MeterCategory, rank a VM by the sum of its rows and price its saving from its Virtual Machines rows alone")]
+    // A question asking for monthly savings is answered from a whole month's cost, never from part of a month scaled up.
+    [InlineData("a re-pricing question that asks for monthly figures and names no month reads the last complete calendar month")]
+    [InlineData("a difference over 730 hours is only the ceiling for a resource that runs every hour of the month")]
     [InlineData("A reservation or savings plan priced from retail rates bills every hour of its term")]
     // A question asking for savings "using Azure retail pricing" got only the saving at the VM's actual October hours,
     // and the judge called the requested retail comparison missing; both figures are now given.
@@ -302,6 +308,10 @@ public sealed class SessionQualityGuidanceTests
     [Fact]
     public void PromptNoLongerOffersTheLastMonthAsACalendarPeriod() =>
         Assert.DoesNotContain("MonthToDate, TheLastMonth and Custom", Prompt);
+
+    [Fact]
+    public void PromptNoLongerPricesAMoveOnTheResourcesWholeCost() =>
+        Assert.DoesNotContain("that actual cost is the resource's whole cost", Prompt);
 
     [Fact]
     public void WebSearchIsOnByDefaultAndScopedToPublicNews()

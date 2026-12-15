@@ -165,7 +165,7 @@ test("the audit-driven evals state what a correct answer contains", () => {
     assert.match(card.rubric, /Each step's tool links the Microsoft Learn page the agent read for that step/);
     for (const [label, pattern] of [
         ["Which AI model is best value?", /Anthropic's pricing page[\s\S]*never 'no published price'[\s\S]*quality score per USD of a blended per-1M price/],
-        ["Cheaper regions for my top 5 VMs", /what it actually cost in the period that was read[\s\S]*ceiling for a VM that ran all month/],
+        ["Cheaper regions for my top 5 VMs", /what its compute actually cost in the period that was read[\s\S]*never its whole cost[\s\S]*never scaled up to a longer one[\s\S]*ceiling for a VM that runs all month/],
     ]) {
         const scenario = extended.find((item) => item.label === label);
         assert.ok(scenario?.rubric.startsWith(base), `${label} keeps the shared rubric`);
