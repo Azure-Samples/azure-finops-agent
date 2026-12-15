@@ -313,9 +313,9 @@ public sealed class SessionQualityGuidanceTests
     public void PromptNoLongerPricesAMoveOnTheResourcesWholeCost() =>
         Assert.DoesNotContain("that actual cost is the resource's whole cost", Prompt);
 
-    // The deployment gate failed a tag audit whose answer the judge accepted: the agent read Resource Graph rows, then
-    // sent a second request in a round of its own (15 December 2026). Nothing told the model where a Resource Graph
-    // response keeps its rows, so a query could not go out with the request.
+    // The deployment gate failed a tag audit whose answer the judge accepted: its second call, in a round of its own,
+    // was counted as a repeat of a result it already had (15 December 2026). Nothing told the model where a Resource
+    // Graph response keeps its rows, so a query could not go out with the request.
     [Fact]
     public void AResourceGraphRequestComputesItsFiguresInTheCallThatFetchesTheRows()
     {
@@ -336,7 +336,7 @@ public sealed class SessionQualityGuidanceTests
             "Math.Round(100.0 * data.Sum(r => r.owner ?? 0) / data.Sum(r => r.total ?? 0), 1)", null, CancellationToken.None));
     }
 
-    // The agent inventory card failed the AI quality report five times in a row once its expectation asked for the
+    // The agent inventory card failed the AI quality report six times in a row once its expectation asked for the
     // licence the sources give, for unread sources by name and for a concrete owner procedure (15 December 2026).
     [Fact]
     public void APrerequisiteTableNamesTheProductsLicenceItsOwnersAndWhatWasNotChecked()
