@@ -241,6 +241,8 @@ public sealed class EvaluationGateTests
         Assert.Contains("Cost Management query and forecast calls running one after another", efficiency);
         Assert.Contains("The host derives the 1-5 efficiency score from these counts", efficiency);
         Assert.Contains("a search plus reading one of its results is one lookup", efficiency);
+        // A known limitation is amber only while the judge accepts the answer; waste belongs in the counts, not in accepted.
+        Assert.Contains("accepted, grounded and complete describe the answer alone", efficiency);
         var schema = root.GetProperty("text").GetProperty("format").GetProperty("schema");
         Assert.Equal(["accepted", "grounded", "complete", "avoidableCalls", "avoidableRounds", "avoidableSeconds", "findings", "reason"],
             schema.GetProperty("required").EnumerateArray().Select(item => item.GetString()));
