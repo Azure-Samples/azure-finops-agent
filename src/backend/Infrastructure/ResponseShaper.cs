@@ -19,6 +19,18 @@ internal static partial class ResponseShaper
     internal static string TimestampLine() =>
         TimestampPrefix + DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "\n";
 
+    internal static async Task<(string Text, int Bytes, bool Capped)> ReadBoundedAsync(HttpContent content, int maxBytes, CancellationToken cancellationToken)
+    {
+        await using var stream = await content.ReadAsStreamAsync(cancellationToken);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[65_536];
+        int read;
+        while (buffer.Length < maxBytes && (read = await stream.ReadAsync(chunk.AsMemory(0, (int)Math.Min(chunk.Length, maxBytes - buffer.Length)), cancellationToken)) > 0)
+            buffer.Write(chunk, 0, read);
+        var capped = buffer.Length >= maxBytes && await stream.ReadAsync(chunk.AsMemory(0, 1), cancellationToken) > 0;
+        return (Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length), (int)buffer.Length, capped);
+    }
+
     /// <summary>Splits the status, timestamp and response-header lines the host writes above a body from the body itself.</summary>
     internal static (string Preamble, string Body) SplitPreamble(string response)
     {

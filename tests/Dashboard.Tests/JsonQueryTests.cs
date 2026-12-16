@@ -149,9 +149,14 @@ public sealed class JsonQueryTests
     [Fact]
     public void ToolCatalogExamplesRun()
     {
-        const string retail = """{"Items":[{"productName":"Virtual Machines Dsv5 Series","meterName":"D2s v5","unitPrice":0.096,"unitOfMeasure":"1 Hour","currencyCode":"USD","armSkuName":"Standard_D2s_v5"}],"retrievedAtUtc":"2026-01-01T00:00:00Z","pages":1,"complete":true}""";
+        const string retail = """{"Items":[{"productName":"Virtual Machines Dsv5 Series","meterName":"D2s v5","unitPrice":0.096,"unitOfMeasure":"1 Hour","currencyCode":"USD","armSkuName":"Standard_D2s_v5"}],"sourceUrl":"https://prices.azure.com/api/retail/prices","retrievedAtUtc":"2026-01-01T00:00:00Z","citation":"Azure Retail Prices API, 1 Jan 2026, 00:00 UTC","pages":1,"complete":true}""";
         Assert.Equal("""[{"productName":"Virtual Machines Dsv5 Series","meterName":"D2s v5","unitPrice":0.096,"unitOfMeasure":"1 Hour","currencyCode":"USD"}]""",
             Run(retail, "Items.Select(i => new { i.productName, i.meterName, unitPrice = Math.Round(i.unitPrice ?? 0, 4), i.unitOfMeasure, i.currencyCode }).Take(20)"));
+        var quote = AzureQueryTools.Crop("HTTP 200 OK\n" + retail, "Items.Select(i => Math.Round((i.unitPrice ?? 0) * 730, 2))", null, CancellationToken.None);
+        Assert.Contains("https://prices.azure.com/api/retail/prices", quote);
+        Assert.Contains("2026-01-01T00:00:00Z", quote);
+        Assert.Contains("Azure Retail Prices API, 1 Jan 2026, 00:00 UTC", quote);
+        Assert.EndsWith("Query result:\n[70.08]", quote);
 
         const string usages = """{"value":[{"name":{"value":"cores","localizedValue":"Total Regional vCPUs"},"currentValue":8,"limit":100,"unit":"Count"},{"name":{"value":"standardDSv5Family","localizedValue":"Standard DSv5 Family vCPUs"},"currentValue":4,"limit":50,"unit":"Count"}]}""";
         Assert.Equal("""[{"name":"cores","used":8,"limit":100}]""",
@@ -188,6 +193,7 @@ public sealed class JsonQueryTests
         using var document = JsonDocument.Parse(json);
         Assert.InRange(document.RootElement.GetArrayLength(), 10, 1999);
         Assert.NotNull(note);
+        Assert.True(EvidenceInspector.Inspect($"Query result:\n{json}\n{note}").Partial);
     }
 
     [Theory]
@@ -205,6 +211,28 @@ public sealed class JsonQueryTests
     [InlineData("string.Format(\"{0}\", 1)")]
     public void OnlyDataMembersAreCallable(string query) =>
         Assert.ThrowsAny<Exception>(() => Run(Vms, query));
+
+    // JSON has no infinity or NaN, and the serializer's refusal failed the whole query with its own message. A change
+    // against a zero base (a team without cost last month) is such a value: it is null, and the result says why.
+    [Fact]
+    public void ADivisionByZeroIsNullWithANoteInsteadOfAFailedQuery()
+    {
+        // The daily response spans both months, but November 20 belongs to neither month-to-date interval.
+        const string cost = """{"properties":{"columns":[{"name":"PreTaxCost","type":"Number"},{"name":"UsageDate","type":"Number"},{"name":"TagValue","type":"String"}],"rows":[[23.75,20261201,"team-a"],[12.5,20261101,"team-a"],[99,20261120,"team-a"],[4,20261203,"team-b"]]}}""";
+        const string current = "g.Where(r => r.UsageDate >= 20261201 && r.UsageDate <= 20261203).Sum(r => r.PreTaxCost ?? 0)";
+        const string prior = "g.Where(r => r.UsageDate >= 20261101 && r.UsageDate <= 20261103).Sum(r => r.PreTaxCost ?? 0)";
+
+        var (json, note) = JsonQuery.Evaluate(JsonQuery.Parse(cost),
+            $"properties.rows.GroupBy(r => r.TagValue).Select(g => new {{ team = g.Key, changePct = Math.Round(100 * ({current} - {prior}) / {prior}, 1) }})",
+            48 * 1024, CancellationToken.None);
+
+        Assert.Equal("""[{"team":"team-a","changePct":90},{"team":"team-b","changePct":null}]""", json);
+        Assert.StartsWith("Not a number, so shown as null:", note);
+        Assert.EndsWith("never as zero.", note);
+        // A single value (0 / 0 is NaN) and a result without such a value: the first is null with the note, the second has none.
+        Assert.Equal(("null", note), JsonQuery.Evaluate(JsonQuery.Parse(Vms), "0.0 / 0", 48 * 1024, CancellationToken.None));
+        Assert.Null(JsonQuery.Evaluate(JsonQuery.Parse(Vms), "1.0 / 4", 48 * 1024, CancellationToken.None).Note);
+    }
 
     [Fact]
     public void RunawayQueriesStopAtTheBudget()
@@ -230,6 +258,16 @@ public sealed class JsonQueryTests
     }
 
     [Fact]
+    public void DroppingAnOversizeContinuationDoesNotImplyCompleteCoverage()
+    {
+        var token = new string('a', 1200);
+        var response = "HTTP 200 OK\n" + $$"""{"data":[1],"$skipToken":"{{token}}","resultTruncated":"false"}""";
+        var projected = AzureQueryTools.Crop(response, "data.Count()", null, CancellationToken.None);
+        Assert.DoesNotContain(token, projected);
+        Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, projected).State);
+    }
+
+    [Fact]
     public void CoverageFieldsTravelBesideTheModelsProjection()
     {
         var metadata = JsonQuery.Metadata(JsonQuery.Parse("""{"complete":false,"pagesRead":10,"value":[{"a":1}],"_finops":{"cacheStatus":"queried"}}"""));
@@ -240,6 +278,40 @@ public sealed class JsonQueryTests
         Assert.NotNull(metadata["_finops"]);
         Assert.Null(metadata["value"]);
         Assert.Null(JsonQuery.Metadata(JsonQuery.Parse("""{"value":[]}""")));
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(10, true)]
+    [InlineData(1000, true)]
+    public void ACostPageCannotBecomeACompleteTotalByCropping(int linkLength, bool partial)
+    {
+        var next = linkLength == 0 ? null : "https://management.azure.com/next?" + new string('a', linkLength);
+        var response = "HTTP 200 OK\n" +
+            $$$"""{"properties":{"nextLink":{{{JsonSerializer.Serialize(next)}}},"columns":[{"name":"PreTaxCost"}],"rows":[[12],[3]]}}""";
+        var projected = AzureQueryTools.Crop(response, "properties.rows.Sum(r => r.PreTaxCost ?? 0)", null, CancellationToken.None);
+
+        Assert.EndsWith("Query result:\n15", projected);
+        Assert.Equal(partial, EvidenceInspector.Inspect(response).Partial);
+        Assert.Equal(partial, EvidenceInspector.Inspect(projected).Partial);
+        if (next is not null) Assert.Equal(linkLength == 10, projected.Contains(next, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(2, "\"false\"", true)]
+    [InlineData(1, "\"true\"", true)]
+    [InlineData(1, "true", true)]
+    [InlineData(1, "\"false\"", false)]
+    public void ResourceGraphCoverageSurvivesComputingATotalInTheFirstCall(int total, string truncated, bool partial)
+    {
+        var response = "HTTP 200 OK\n" +
+            $$"""{"totalRecords":{{total}},"count":1,"resultTruncated":{{truncated}},"data":[{"tagged":3,"total":4}]}""";
+        var result = AzureQueryTools.Crop(response,
+            "100.0 * data.Sum(r => r.tagged ?? 0) / data.Sum(r => r.total ?? 0)", null, CancellationToken.None);
+
+        Assert.EndsWith("Query result:\n75", result);
+        Assert.Equal(partial, EvidenceInspector.Inspect(response).Partial);
+        Assert.Equal(partial, EvidenceInspector.Inspect(result).Partial);
     }
 
     [Fact]

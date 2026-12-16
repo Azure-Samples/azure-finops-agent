@@ -119,36 +119,29 @@ internal static class PublicWebReader
             activity?.SetTag("fetch.status_code", (int)res.StatusCode);
             activity?.SetTag("fetch.content_type", contentType);
 
-            await using var stream = await res.Content.ReadAsStreamAsync(deadline.Token);
-            using var ms = new MemoryStream();
-            var buffer = new byte[16_384];
-            var total = 0;
-            int read;
-            while (total < cap && (read = await stream.ReadAsync(
-                buffer.AsMemory(0, Math.Min(buffer.Length, cap - total)), deadline.Token)) > 0)
-            {
-                ms.Write(buffer, 0, read);
-                total += read;
-            }
-            var raw = Encoding.UTF8.GetString(ms.ToArray());
+            var (raw, total, capped) = await ResponseShaper.ReadBoundedAsync(res.Content, cap, deadline.Token);
             activity?.SetTag("fetch.bytes", total);
             var status = $"HTTP {(int)res.StatusCode} {res.StatusCode}\n";
 
-            if (res.IsSuccessStatusCode && !html && total < cap
+            if (res.IsSuccessStatusCode && !html && !capped
                 && Structured(raw, contentType) is { } structured)
             {
                 activity?.SetTag("fetch.structured", true);
                 return status + (timestamp ? ResponseShaper.TimestampLine() : "") + structured;
             }
 
-            var body = html ? StripHtml(raw) : raw;
+            var recordsCapped = false;
+            var body = html ? StripHtml(raw, out recordsCapped) : raw;
             activity?.SetTag("fetch.output_chars", body.Length);
 
             var sb = new StringBuilder();
             sb.Append(status);
             sb.AppendLine($"Final URL: {res.RequestMessage?.RequestUri ?? uri}");
             sb.AppendLine($"Content-Type: {contentType}");
-            sb.AppendLine($"Bytes on wire: {total}{(total >= cap ? " (size cap reached; the rest of the page was not read)" : "")}");
+            sb.Append($"Bytes on wire: {total}");
+            if (capped) sb.Append(" (PARTIAL RESULT: size cap reached; the rest of the page was not read)");
+            if (recordsCapped) sb.Append(" (PARTIAL RESULT: embedded records reached the extraction limit)");
+            sb.AppendLine();
             sb.AppendLine($"UTC: {DateTimeOffset.UtcNow:O}");
             sb.AppendLine();
             sb.Append(body);
@@ -196,6 +189,9 @@ internal static class PublicWebReader
     private static readonly Regex TableRows = new(
         @"<tr\b[^>]*>((?>(?:(?!</?tr\b).)*))</tr\s*>",
         RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex Headings = new(
+        @"<h[1-6]\b[^>]*>((?>(?:(?!</?h[1-6]\b).)*))</h[1-6]\s*>",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
     private static readonly Regex CellEnds = new(@"</t[dh]\s*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex BlockEnds = new(
         @"<br\b[^>]*>|<hr\b[^>]*>|</(?:p|li|h[1-6]|dt|dd|ul|ol|dl|table|thead|tbody|tfoot|caption|section|article|aside|main|blockquote|pre|figcaption|details|summary)\s*>",
@@ -204,11 +200,27 @@ internal static class PublicWebReader
     private static readonly Regex Whitespace = new(@"[ \t]+", RegexOptions.Compiled);
     private static readonly Regex BlankLines = new(@"\n{3,}", RegexOptions.Compiled);
 
-    private static string StripHtml(string html)
+    private static string StripHtml(string html, out bool recordsCapped)
     {
-        var records = EmbeddedRecords(html);
+        var records = EmbeddedRecords(html, out recordsCapped);
         var s = DropBlocks.Replace(html, " ");
-        s = TableRows.Replace(s, row => "\n" + Tags.Replace(CellEnds.Replace(row.Groups[1].Value, " | "), " ").ReplaceLineEndings(" ") + "\n");
+        // A crop by model name otherwise returns identical labels from standard, fast and batch pricing tables.
+        var heading = Headings.Match(s);
+        var section = "";
+        var remaining = MaxRecordCharacters;
+        s = TableRows.Replace(s, row =>
+        {
+            while (heading.Success && heading.Index < row.Index)
+            {
+                var title = Tags.Replace(heading.Groups[1].Value, " ").ReplaceLineEndings(" ").Trim();
+                section = title.Length is > 0 and <= MaxValueLength ? $" [Section: {title}]" : "";
+                heading = heading.NextMatch();
+            }
+            var cells = Tags.Replace(CellEnds.Replace(row.Groups[1].Value, " | "), " ").ReplaceLineEndings(" ").TrimEnd().TrimEnd('|').TrimEnd();
+            if (section.Length > remaining) return "\n" + cells + "\n";
+            remaining -= section.Length;
+            return "\n" + cells + section + "\n";
+        });
         s = BlockEnds.Replace(s, "\n");
         s = Tags.Replace(s, " ");
         s = WebUtility.HtmlDecode(s);
@@ -238,7 +250,7 @@ internal static class PublicWebReader
     private static readonly HashSet<string> NameKeys = new(StringComparer.OrdinalIgnoreCase) { "name", "title", "label", "model", "modelName", "displayName", "shortName" };
     private static readonly JsonDocumentOptions EmbeddedJson = new() { MaxDepth = 256 };
 
-    private static List<string> EmbeddedRecords(string html)
+    private static List<string> EmbeddedRecords(string html, out bool capped)
     {
         var records = new RecordLines();
         var flight = new StringBuilder();
@@ -250,6 +262,7 @@ internal static class PublicWebReader
         }
         foreach (var row in flight.ToString().Split('\n'))
             if (FlightRow.Match(row) is { Success: true } prefix) records.AddJson(row[prefix.Length..]);
+        capped = records.Full;
         return records.Lines;
     }
 
@@ -272,7 +285,7 @@ internal static class PublicWebReader
         private readonly HashSet<string> _seen = new(StringComparer.Ordinal);
         private int _characters;
         public List<string> Lines { get; } = [];
-        private bool Full => Lines.Count >= MaxRecords || _characters >= MaxRecordCharacters;
+        public bool Full => Lines.Count >= MaxRecords || _characters >= MaxRecordCharacters;
 
         public void AddJson(string json)
         {
@@ -353,6 +366,9 @@ internal static class PublicWebReader
                     return "true";
                 case JsonValueKind.False:
                     return "false";
+                case JsonValueKind.Null:
+                    // A publisher can list individual test scores but explicitly have no overall index.
+                    return "null";
                 case JsonValueKind.String:
                     var text = value.GetString()?.ReplaceLineEndings(" ").Trim();
                     if (string.IsNullOrEmpty(text)

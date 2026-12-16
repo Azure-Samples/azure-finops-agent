@@ -3,6 +3,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using AzureFinOps.Dashboard.AI.Tools;
+using AzureFinOps.Dashboard.Infrastructure;
 
 namespace Dashboard.Tests;
 
@@ -69,6 +70,36 @@ public sealed class PublicWebReaderTests
             CultureInfo.CurrentCulture = originalCulture;
         }
     }
+
+    [Fact]
+    public async Task FilteringByNameKeepsThePriceSectionAndAnExplicitlyUnscoredBenchmark()
+    {
+        const string html = """
+            <h2>Standard rates</h2><table><tr><td>Variant A</td><td>8</td></tr></table>
+            <h3><span>Fast mode</span></h3><table><tr><td>Variant A</td><td>16</td></tr></table>
+            <h2>Batch</h2><table><tr><td>Variant A</td><td>4</td></tr></table>
+            <script type="application/json">[{"name":"Variant A","index":null,"scores":{"subtest":0.7}},{"name":"Variant B","index":10}]</script>
+            """;
+        using var client = new HttpClient(new ResponseHandler(new MemoryStream(Encoding.UTF8.GetBytes(html))));
+        var result = await PublicWebReader.FetchPageAsync(client, Source, CancellationToken.None);
+        var cropped = AzureQueryTools.Crop(result, "lines.Where(l => l.Contains(\"Variant A\"))", null, CancellationToken.None);
+        Assert.Contains("Variant A | 8 [Section: Standard rates]", cropped);
+        Assert.Contains("Variant A | 16 [Section: Fast mode]", cropped);
+        Assert.Contains("Variant A | 4 [Section: Batch]", cropped);
+        Assert.Contains("name: Variant A; index: null; scores.subtest: 0.7", cropped);
+        Assert.DoesNotContain("Variant B", cropped);
+    }
+
+    [Theory]
+    [InlineData("abcd", false)]
+    [InlineData("abcde", true)]
+    public async Task OnlyAnUnreadByteMakesABoundedReadPartial(string input, bool capped)
+    {
+        using var body = new StringContent(input);
+        var read = await ResponseShaper.ReadBoundedAsync(body, 4, CancellationToken.None);
+        Assert.Equal(("abcd", 4, capped), read);
+    }
+
     [Fact]
     public async Task StructuredBodiesBecomeRetainableJson()
     {

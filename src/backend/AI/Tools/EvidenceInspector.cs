@@ -53,12 +53,30 @@ internal static partial class EvidenceInspector
         return new(retried ? "recovered" : "complete");
     }
 
+    private static bool IncompletePage(JsonElement element)
+    {
+        if (element.TryGetProperty("properties", out var table) && table.ValueKind == JsonValueKind.Object
+            && table.TryGetProperty("rows", out var records) && records.ValueKind == JsonValueKind.Array
+            && table.TryGetProperty("nextLink", out var next) && next.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(next.GetString())) return true;
+        if (element.TryGetProperty("$skipToken", out var token) && token.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(token.GetString())) return true;
+        if (!element.TryGetProperty("resultTruncated", out var truncated)) return false;
+        if (truncated.ValueKind == JsonValueKind.True || truncated.ValueKind == JsonValueKind.String
+            && string.Equals(truncated.GetString(), "true", StringComparison.OrdinalIgnoreCase)) return true;
+        // Resource Graph can return only one page even with resultTruncated="false".
+        return element.TryGetProperty("totalRecords", out var total) && total.ValueKind == JsonValueKind.Number
+            && element.TryGetProperty("count", out var count) && count.ValueKind == JsonValueKind.Number
+            && total.TryGetInt64(out var totalRows) && count.TryGetInt64(out var rows) && rows < totalRows;
+    }
+
     internal static (bool Success, bool Fresh, bool Partial) Inspect(string text)
     {
         var success = !string.IsNullOrWhiteSpace(text) && !text.StartsWith("Error", StringComparison.OrdinalIgnoreCase)
             && !text.StartsWith("HTTP 4", StringComparison.Ordinal) && !text.StartsWith("HTTP 5", StringComparison.Ordinal);
         var fresh = !text.Contains("stale_during_cooldown", StringComparison.Ordinal);
         var partial = text.Contains("PARTIAL RESULT", StringComparison.Ordinal) || text.Contains("\"complete\":false", StringComparison.Ordinal)
+            || text.Contains("\nResult truncated:", StringComparison.Ordinal) || text.Contains("\nResult truncated to the ", StringComparison.Ordinal)
             || text.Contains("Output omitted to keep the combined result small", StringComparison.Ordinal);
 
         void Visit(JsonElement element)
@@ -69,6 +87,7 @@ internal static partial class EvidenceInspector
                 return;
             }
             if (element.ValueKind != JsonValueKind.Object) return;
+            if (IncompletePage(element)) partial = true;
             foreach (var property in element.EnumerateObject())
             {
                 var value = property.Value;

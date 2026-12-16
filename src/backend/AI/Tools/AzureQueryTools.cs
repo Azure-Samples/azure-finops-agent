@@ -53,7 +53,9 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         - Any other public https URL, GET only and without credentials: GitHub, vendor pricing pages, and the public Azure status feed https://azure.status.microsoft/en-us/status/feed/ (not tenant-specific: an empty feed does not prove a resource is healthy; use ARM Microsoft.ResourceHealth for a named resource). Azure's own pricing pages (azure.microsoft.com/pricing) fill their price tables in the browser, so a GET returns placeholders ($-) instead of prices: take Azure prices from the Retail Prices API and pricing terms (what a price includes, how a meter bills) from Microsoft Learn, never from those pages. Microsoft Learn documentation is searched with microsoft_docs_search and read with microsoft_docs_fetch instead; only when those tools are not available, search https://learn.microsoft.com/api/search?search=<terms>&locale=en-us (locale is required) here and fetch only URLs it returns. Pages become text lines, one per table row (cells separated by |), paragraph, heading or list item, followed by the records the page's scripts embed (the data behind its tables and charts, which its visible rows often show only in part), one per line: "name: …; field: value; …". Read the part you need in the same call with query: lines.Where(l => l.Contains("...")).Take(40) for matching lines, or lines.SkipWhile(l => !l.Contains("...")).Take(60) for the section that starts at the first match (lists have no IndexOf; TakeWhile(...).Count() is its index), never refetching a page to bisect line ranges.
         Host rules:
         - DELETE is blocked. ARM POST is limited to read-only endpoints: Cost Management query/forecast/report generation/pricesheet download, Resource Graph, reservation and savings-plan price calculation, PolicyInsights policy-state summarize/queryResults and policy-event queryResults, management-group entities, carbon reports, Spot placement scores and Network Watcher connectivityCheck from an existing VM (body {source:{resourceId:<VM id>},destination:{address,port}}). Action POSTs such as start, restart, deallocate, power off or return are blocked. QueryAzure never sends PUT or PATCH, nor any change to Copilot cost management: propose an ARM or Copilot cost management change with ApplyAzureChange, which runs only after the user approves it in the UI; never claim a change was applied before its result says so. A 201 or 202 result is accepted, not complete: poll its Azure-AsyncOperation or Location URL with GET, after any Retry-After, until a terminal status. Microsoft Graph is read with GET here (POST only for the read-only getByIds, getMemberGroups, getMemberObjects, checkMemberGroups and checkMemberObjects lookups, never $batch).
-        - Cost Management, Consumption and PolicyInsights paths need a scope prefix (/subscriptions/{id}, a resource group, a management group or a billing account). Resource Graph bodies list the requested scope in an explicit subscriptions or managementGroups array, and Resource Graph KQL rejects kind, type and count as assigned column names in project, extend or summarize (write resourceKind='x' or n=count()). A type filter that names no real resource type returns zero rows, not an error, so zero rows show absence only for a type name copied from returned data or a provider listing; to find which types exist, summarize count() by type over the scope first.
+        - Cost Management, Consumption and PolicyInsights paths need a scope prefix (/subscriptions/{id}, a resource group, a management group or a billing account). Resource Graph bodies list the requested scope in an explicit subscriptions or managementGroups array, and Resource Graph KQL rejects kind, type and count as assigned column names in project, extend or summarize (write resourceKind='x' or n=count()). A Resource Graph response is {totalRecords, count, data}: data lists the rows, one object per row with the columns the KQL named (data.rows only for explicit resultFormat table). Compute totals, rankings and shares in that request's KQL or query (data.Sum(r => r.total ?? 0)), never in another request for rows already returned. A page with count < totalRecords, resultTruncated true or a $skipToken is partial. Aggregate at source or pass the returned $skipToken in options.$skipToken with the same query and scope until all rows are covered. A type filter that names no real resource type returns zero rows, not an error, so zero rows show absence only for a type name copied from returned data or a provider listing; to find which types exist, summarize count() by type over the scope first.
+        - In query arithmetic, use floating-point literals before division or Math.Round (100.0 * part / total, not 100 * (part / total)). Integer division truncates. Check a zero denominator before dividing; a rate with no base is not applicable, not zero.
+        - A Cost Management query POST with properties.nextLink returned only part of the rows. Continue that same scoped query and body at the returned ARM link or narrow the request before reporting totals; never present a single page as the whole cost.
         - Send requests of the same kind (one per region, subscription or scope) as several url lines in one call: GETs, or POSTs sharing one body; the host applies the same query to each, or combine once to all of them, runs at most 4 at a time and shows a schema shared by several large responses once. Make other independent calls in parallel in one response instead of one after another. Cost Management /query and /forecast are tenant-throttled: the host runs them one at a time, and when the service throttles one it waits out each cooldown the service names and retries, for up to five minutes, while the user sees the countdown. After a returned 429, make no further Cost Management calls this turn and report the retry deadline.
         - Paginated GET results (nextLink, @odata.nextLink, NextPageLink, including sessions@odata.nextLink on Copilot user usage detail) are followed on the same host for up to 10 pages; complete=false means more pages remained, and a response with no pagesRead or complete had no next page, so its list is complete (say so, never "pagination not reported"). Page coverage is not source freshness. Use the dedicated /sessions collection with $top=100 and id included for full session lists. A session without an identifier may be missing even on a complete read.
         Filter, aggregate and limit at the source ($filter/$top where supported, KQL summarize/project, Cost Management grouping), aggregating before limiting. Preserve scope, dates, currency, cost type, pagination and partial coverage in the answer.
@@ -266,21 +268,25 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             try
             {
                 var text = Crop(await send(url, cancellationToken), query, (schemas, index + 1), cancellationToken);
-                return (Text: text, Success: EvidenceInspector.Inspect(text).Success);
+                var evidence = EvidenceInspector.Inspect(text);
+                return (Text: text, evidence.Success, evidence.Partial);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                return (Text: "Error: " + exception.Message, Success: false);
+                return (Text: "Error: " + exception.Message, Success: false, Partial: false);
             }
             finally { gate.Release(); }
         }));
         var failed = outputs.Count(output => !output.Success);
+        var partial = outputs.Count(output => output.Success && output.Partial);
         var absent = outputs.Count(output => !output.Success && IsAbsent(output.Text));
         var absentNote = absent == 0 ? ""
             : $" {absent} of them {(absent == 1 ? "is a 404 that says" : "are 404s that say")} the requested item does not exist, which shows it is absent.";
         var result = new StringBuilder(failed == urls.Length ? $"Error: all {urls.Length} requests failed.{absentNote}\n"
             : failed > 0 ? $"PARTIAL RESULT: {failed} of {urls.Length} requests failed; a failed request is unknown, not empty.{absentNote}\n"
             : $"{urls.Length} requests succeeded; results follow in url order.\n");
+        // Inline bodies in a batch aren't a JSON document and have no Coverage line for the inspector to re-read.
+        if (partial > 0) result.Append($"PARTIAL RESULT: {partial} of {urls.Length} requests returned incomplete evidence.\n");
         for (var index = 0; index < urls.Length; index++)
         {
             var output = outputs[index].Text;
@@ -676,7 +682,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         request.Headers.TryAddWithoutValidation("x-ms-version", StorageVersion);
         if (!listing) request.Headers.TryAddWithoutValidation("x-ms-range", $"bytes=0-{MaxStorageBytes - 1}");
         using var response = await StorageHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
-        var (text, bytes, capped) = await ReadBoundedAsync(response.Content, listing ? 16_000_000 : MaxStorageBytes, cancellation.Token);
+        var (text, bytes, capped) = await ResponseShaper.ReadBoundedAsync(response.Content, listing ? 16_000_000 : MaxStorageBytes, cancellation.Token);
         var total = response.Content.Headers.ContentRange?.Length;
         var truncated = capped || total > bytes;
         var status = (int)response.StatusCode == 206 && !truncated ? "HTTP 200 OK" : $"HTTP {(int)response.StatusCode} {response.StatusCode}";
@@ -705,18 +711,6 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             return true;
         }
         catch (JsonException) { return false; }
-    }
-
-    private static async Task<(string Text, int Bytes, bool Capped)> ReadBoundedAsync(HttpContent content, int maxBytes, CancellationToken cancellationToken)
-    {
-        await using var stream = await content.ReadAsStreamAsync(cancellationToken);
-        using var buffer = new MemoryStream();
-        var chunk = new byte[65_536];
-        int read;
-        while (buffer.Length < maxBytes && (read = await stream.ReadAsync(chunk.AsMemory(0, (int)Math.Min(chunk.Length, maxBytes - buffer.Length)), cancellationToken)) > 0)
-            buffer.Write(chunk, 0, read);
-        var capped = buffer.Length >= maxBytes && await stream.ReadAsync(chunk.AsMemory(0, 1), cancellationToken) > 0;
-        return (Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length), (int)buffer.Length, capped);
     }
 
     private static async Task<string> RetailAsync(Uri uri, HttpMethod method, int maxPages, bool timestamp,
@@ -755,10 +749,13 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         }
         activity?.SetTag("pricing.pages", pages);
         activity?.SetTag("pricing.rows", items.Count);
+        var retrieved = DateTimeOffset.UtcNow;
         var result = new JsonObject
         {
             ["source"] = "Azure Retail Prices API",
-            ["retrievedAtUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+            ["sourceUrl"] = "https://prices.azure.com/api/retail/prices",
+            ["retrievedAtUtc"] = retrieved.ToString("O", CultureInfo.InvariantCulture),
+            ["citation"] = "Azure Retail Prices API, " + retrieved.ToString("d MMM yyyy, HH:mm 'UTC'", CultureInfo.InvariantCulture),
             ["filter"] = filter,
             ["currencyCode"] = currency,
             ["pages"] = pages,

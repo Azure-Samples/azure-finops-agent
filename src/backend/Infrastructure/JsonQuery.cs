@@ -813,9 +813,55 @@ internal static partial class JsonQuery
 
     private static (string Json, string? Note) Serialize(object? result, int maxCharacters, Budget budget)
     {
+        _notNumbers = false;
+        var (json, note) = Write(result, maxCharacters, budget);
+        return _notNumbers ? (json, note is null ? NotNumbers : note + "\n" + NotNumbers) : (json, note);
+    }
+
+    // JSON has no infinity or NaN and the serializer refuses them, which failed the whole query with its own message:
+    // a change against a zero base is a division by zero. Such a value is written as null and the result says so.
+    private const string NotNumbers = "Not a number, so shown as null: a value that is infinite or undefined (a division by zero, such as a change against a zero base). Report it as not applicable, never as zero.";
+
+    [ThreadStatic] private static bool _notNumbers;
+
+    private static readonly JsonSerializerOptions ResultJson = new() { Converters = { new FiniteDouble(), new FiniteSingle() } };
+
+    private sealed class FiniteDouble : System.Text.Json.Serialization.JsonConverter<double>
+    {
+        public override double Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.GetDouble();
+
+        public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options)
+        {
+            if (double.IsFinite(value)) writer.WriteNumberValue(value);
+            else
+            {
+                _notNumbers = true;
+                writer.WriteNullValue();
+            }
+        }
+    }
+
+    private sealed class FiniteSingle : System.Text.Json.Serialization.JsonConverter<float>
+    {
+        public override float Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.GetSingle();
+
+        public override void Write(Utf8JsonWriter writer, float value, JsonSerializerOptions options)
+        {
+            if (float.IsFinite(value)) writer.WriteNumberValue(value);
+            else
+            {
+                _notNumbers = true;
+                writer.WriteNullValue();
+            }
+        }
+    }
+
+    private static (string Json, string? Note) Write(object? result, int maxCharacters, Budget budget)
+    {
         if (result is null or string || result is not IEnumerable sequence)
         {
-            var node = JsonSerializer.SerializeToNode(Plain(result), Plain(result)?.GetType() ?? typeof(object));
+            var value = Plain(result);
+            var node = JsonSerializer.SerializeToNode(value, value?.GetType() ?? typeof(object), ResultJson);
             var single = node?.ToJsonString() ?? "null";
             if (single.Length <= maxCharacters) return (single, null);
             return Shrink(node!, maxCharacters) is { } cut
@@ -830,8 +876,14 @@ internal static partial class JsonQuery
             budget.Step();
             total++;
             if (text.Length >= maxCharacters) continue;
-            var json = JsonSerializer.Serialize(Plain(item), Plain(item)?.GetType() ?? typeof(object));
-            if (text.Length + json.Length > maxCharacters) continue;
+            var before = _notNumbers;
+            var value = Plain(item);
+            var json = JsonSerializer.Serialize(value, value?.GetType() ?? typeof(object), ResultJson);
+            if (text.Length + json.Length > maxCharacters)
+            {
+                _notNumbers = before;
+                continue;
+            }
             if (written++ > 0) text.Append(',');
             text.Append(json);
         }
@@ -876,16 +928,29 @@ internal static partial class JsonQuery
     internal static JsonObject? Metadata(JsonNode root)
     {
         if (root is not JsonObject item) return null;
+        const int scalarLimit = 600;
         var metadata = new JsonObject();
         foreach (var (name, value) in item)
-            if (MetadataFields.Contains(name) && value is not null && (value is not JsonValue || value.ToJsonString().Length <= 600))
+            if (MetadataFields.Contains(name) && value is not null && (value is not JsonValue || value.ToJsonString().Length <= scalarLimit))
                 metadata[name] = value.DeepClone();
+        if (item["$skipToken"] is JsonValue token && !metadata.ContainsKey("$skipToken")
+            && token.TryGetValue<string>(out var continuation) && !string.IsNullOrWhiteSpace(continuation))
+            metadata["partial"] = true;
+        // The Cost Management query POST puts its continuation beside the rows, not at the root.
+        if (item["properties"] is JsonObject table && table["rows"] is JsonArray
+            && table["nextLink"] is JsonValue next && next.TryGetValue<string>(out var link) && !string.IsNullOrWhiteSpace(link))
+        {
+            metadata["partial"] = true;
+            if (next.ToJsonString().Length <= scalarLimit)
+                metadata["properties"] = new JsonObject { ["nextLink"] = link };
+        }
         return metadata.Count == 0 ? null : metadata;
     }
 
     private static readonly HashSet<string> MetadataFields = new(StringComparer.Ordinal)
     {
-        "complete", "partial", "pagesRead", "pages", "pageFailure", "count", "retrievedAtUtc", "source", "filter", "currencyCode",
+        "complete", "partial", "pagesRead", "pages", "pageFailure", "count", "totalRecords", "resultTruncated", "$skipToken",
+        "retrievedAtUtc", "source", "sourceUrl", "citation", "filter", "currencyCode",
         "nextLink", "@odata.nextLink", "sessions@odata.nextLink", "NextMarker", "_finops", "_request", "_apiVersion", "sourceEvidence",
     };
 

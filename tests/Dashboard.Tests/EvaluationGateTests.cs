@@ -229,7 +229,7 @@ public sealed class EvaluationGateTests
             Tools =
             [
                 new("QueryAzure", true, "{}", null, "{\"url\":\"/a\"}", 1000, 3000),
-                new("QueryAzure", true, "HTTP 403 Forbidden\n{}", null, "{\"url\":\"/b\"}", 1500, 2500),
+                new("QueryAzure", true, "HTTP 403 Forbidden\n{}", null, "{\"url\":\"/b\"}", 1500, 3000, ExecutionMs: 50),
                 new("QueryAzure", true, "{}", null, "{\"query\":\"new { total = 1 + 2 }\"}", 4000, 5000)
             ]
         };
@@ -241,6 +241,8 @@ public sealed class EvaluationGateTests
         Assert.Contains("Cost Management query and forecast calls running one after another", efficiency);
         Assert.Contains("The host derives the 1-5 efficiency score from these counts", efficiency);
         Assert.Contains("a search plus reading one of its results is one lookup", efficiency);
+        // A known limitation is amber only while the judge accepts the answer; waste belongs in the counts, not in accepted.
+        Assert.Contains("accepted, grounded and complete describe the answer alone", efficiency);
         var schema = root.GetProperty("text").GetProperty("format").GetProperty("schema");
         Assert.Equal(["accepted", "grounded", "complete", "avoidableCalls", "avoidableRounds", "avoidableSeconds", "findings", "reason"],
             schema.GetProperty("required").EnumerateArray().Select(item => item.GetString()));
@@ -270,8 +272,10 @@ public sealed class EvaluationGateTests
         Assert.Equal(["/a", "/b", "new { total = 1 + 2 }"], tools.Select(tool => JsonDocument.Parse(tool.GetProperty("arguments").GetString()!).RootElement.EnumerateObject().First().Value.GetString()));
         Assert.Equal([true, false, true], tools.Select(tool => tool.GetProperty("succeeded").GetBoolean()));
         Assert.Equal(1.5, tools[1].GetProperty("startSeconds").GetDouble());
-        Assert.Equal(2.5, tools[1].GetProperty("endSeconds").GetDouble());
-        Assert.Equal(1, tools[1].GetProperty("durationSeconds").GetDouble());
+        Assert.Equal(3, tools[1].GetProperty("endSeconds").GetDouble());
+        Assert.Equal(1.5, tools[1].GetProperty("durationSeconds").GetDouble());
+        Assert.Equal(0.05, tools[1].GetProperty("executionSeconds").GetDouble());
+        Assert.Equal(JsonValueKind.Null, tools[0].GetProperty("executionSeconds").ValueKind);
     }
 
     [Fact]
