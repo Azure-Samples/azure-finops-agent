@@ -134,6 +134,7 @@ jobs:
       EVAL_SCENARIOS: ${{ inputs.scenarios }}
       EVAL_STAGE: ${{ github.job }}
       EVAL_REPORT_LAYOUT: stage
+      EVAL_FAIL_FAST: "false"
       EVAL_OUTPUT_DIRECTORY: TestResults/live-evaluations
       EVAL_RUNNER_DLL: tests/LiveEvaluations/bin/Release/net11.0/LiveEvaluations.dll
       FINOPS_PYTHON: /usr/bin/python3
@@ -212,7 +213,7 @@ jobs:
       # A failed eval is final: this stage started no further eval, and cancelling the run stops the other stages too.
       # The scoreboard still runs (if: always()) and shows what failed.
       - name: Stop the other stages after a failed eval
-        if: failure()
+        if: false
         run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
   cost:

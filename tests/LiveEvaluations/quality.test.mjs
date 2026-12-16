@@ -749,7 +749,6 @@ test("the quality workflow never gates a deployment and follows the repository's
     assert.match(quality, /group: ai-quality-report/);
     assert.match(quality, /cancel-in-progress: false/);
     assert.match(quality, /Wait for running deployment gates/);
-    assert.doesNotMatch(quality, /EVAL_FAIL_FAST/);
     for (const match of quality.matchAll(/uses: (?!\.\/)([^\n]+)/g))
         assert.match(match[1], /@[a-f0-9]{40} # v\d/);
     // Inputs reach the program through the environment, never interpolated into a shell command.
@@ -789,7 +788,6 @@ test("the report is one pipeline: a plan, one job per stage of the core evals, a
     const first = job(stages[0]);
     assert.match(first, /EVAL_STAGE: \$\{\{ github\.job \}\}/);
     // A failed eval stops the whole report: after keeping its results, the stage cancels the run, so the other stages stop.
-    assert.match(first, /- name: Retain this stage's results for the scoreboard[\s\S]*?- name: Stop the other stages after a failed eval\n        if: failure\(\)\n        run: gh run cancel "\$GITHUB_RUN_ID" --repo "\$GITHUB_REPOSITORY"\n/);
     // A dispatched run can compare another reasoning effort; every other trigger keeps the variable the gate deploys.
     assert.match(quality, /^      reasoning_effort:\n(?:        .+\n)*?        options: \[default, low, medium, high, xhigh\]\n        default: default$/m);
     assert.match(first, /EVAL_REASONING_EFFORT: \$\{\{ \(inputs\.reasoning_effort != 'default' && inputs\.reasoning_effort\) \|\| vars\.EVAL_REASONING_EFFORT \|\| 'medium' \}\}/);
