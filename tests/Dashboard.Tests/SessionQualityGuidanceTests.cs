@@ -125,7 +125,10 @@ public sealed class SessionQualityGuidanceTests
     [InlineData("{\"usage\":{\"name\":\"UsageQuantity\",\"function\":\"Sum\"}}")]
     // A chargeback answer claimed 0% owner-tag coverage for 1 October to 10 November although its owner queries covered
     // only 1-10 October and 1-10 November (live gate, 10 November 2026).
-    [InlineData("report each key's billed coverage from those rows for exactly the period they cover (the first key's for each compared period, the other key's for the whole span), never one key's coverage over a period its rows did not cover")]
+    [InlineData("Report each key's billed coverage for exactly the dates checked")]
+    [InlineData("one request per key per scope in the first round, identical dates and granularity for every key")]
+    [InlineData("Exclude the intervening days of the prior month")]
+    [InlineData("use the key covering more current cost for both periods, never add them")]
     // The agent inventory card asks what each step needs; 12 of its 22 answers wrote "eligible plan" or "appropriate
     // permissions" although the documentation they had read named the license, preview opt-in and admin role (Oct 2026).
     // Asking only to name each item left rows vague, and the quality report's judge wanted plan names in the rows and
@@ -134,7 +137,8 @@ public sealed class SessionQualityGuidanceTests
     // The cell word limit made the model trim a step's prerequisites (Global Secure Access, an Agent 365 license), which
     // the judge rejected as omissions (November 2026): the needs list is complete however long it is.
     [InlineData("as one list of every such item the sources you read give for that step, however long (the word limit above is for the other cells, so never drop an item to keep this cell short)")]
-    [InlineData("\"none needed\" where a source says so and unconfirmed where no source states it")]
+    [InlineData("\"none needed\" only where a source explicitly says so")]
+    [InlineData("if a dedicated source is silent, write \"No additional <field> documented in the reviewed source\"")]
     [InlineData("never eligible plan, existing licenses or appropriate permissions")]
     // A tender needing a PDF got HTML without a word, and "execute the bash script" got a request to upload the script back.
     [InlineData("You cannot write PDF, Word or PowerPoint files or run a script")]
@@ -155,12 +159,12 @@ public sealed class SessionQualityGuidanceTests
     [InlineData("properties.publicIPPrefix only names the prefix it was allocated from and says nothing about attachment")]
     // Session evaluation of 107 conversations (November 2026). The agent-inventory card, a quarter of all points lost,
     // left its steps without a way to follow them and most of what they need unconfirmed after three page reads.
-    [InlineData("for a table that states what each step needs, one page per product the question names, at most five")]
+    [InlineData("up to five procedure pages in total for a table that states what each step needs")]
     // A later quality report put the links in citations after the table instead (the "link each source once" rule
     // pulled them out of the cells) and wrote "tenant permissions; licensing varies" for a step no source covered.
     [InlineData("In a table of steps, each step's tool cell is itself a link, [tool](url) inside the cell, to the Microsoft Learn page a search or fetch returned for that step")]
     [InlineData("that cell link is the page's citation, so the page needs no second link after the table, and a link after the table never replaces it")]
-    [InlineData("nor any other phrase that names no license, opt-in or role (such as tenant permissions or licensing varies), which is unconfirmed")]
+    [InlineData("nor any other phrase that names no license, opt-in or role (such as tenant permissions or licensing varies)")]
     // Even so, a later report's inventory answer linked nothing; the row format now sits in the documentation-question
     // workflow where the answer is planned, and a link counts as the cell's one value.
     [InlineData("A table of steps writes each step's tool as a link to the Learn page read for that step, in the tool cell itself: | 1. <step> | [<tool>](<that page's URL>) | <what to do> | License: <license>; Preview: <opt-in>; Role: <role> |")]
@@ -341,11 +345,15 @@ public sealed class SessionQualityGuidanceTests
     [Fact]
     public void APrerequisiteTableNamesTheProductsLicenceItsOwnersAndWhatWasNotChecked()
     {
+        Assert.DoesNotContain("unconfirmed where no source states it", Prompt);
         Assert.Contains("A step done in a product needs that product's own license, opt-in and role as well", Prompt);
         Assert.Contains("is written as not checked, with that page's name", Prompt);
         Assert.Contains("in one closing note: what the pages read do not document, and the sources not checked, each by name", Prompt);
         Assert.Contains("the owners and sponsors of an agent identity in Microsoft Entra Agent ID", Prompt);
-        Assert.Contains("the configuration guide of one other-cloud platform the searches returned", Prompt);
+        Assert.Contains("the source administrator's concrete setup, the admin center connection steps, sync and verification", Prompt);
+        Assert.Contains("read the relevant procedure URLs below directly with microsoft_docs_fetch", Prompt);
+        Assert.Contains("https://learn.microsoft.com/microsoft-agent-365/admin/agent-actions", Prompt);
+        Assert.Contains("https://learn.microsoft.com/microsoft-agent-365/admin/agent-shadow-ai", Prompt);
     }
 
     [Fact]

@@ -928,17 +928,26 @@ internal static partial class JsonQuery
     internal static JsonObject? Metadata(JsonNode root)
     {
         if (root is not JsonObject item) return null;
+        const int scalarLimit = 600;
         var metadata = new JsonObject();
         foreach (var (name, value) in item)
-            if (MetadataFields.Contains(name) && value is not null && (value is not JsonValue || value.ToJsonString().Length <= 600))
+            if (MetadataFields.Contains(name) && value is not null && (value is not JsonValue || value.ToJsonString().Length <= scalarLimit))
                 metadata[name] = value.DeepClone();
+        // The Cost Management query POST puts its continuation beside the rows, not at the root.
+        if (item["properties"] is JsonObject table && table["rows"] is JsonArray
+            && table["nextLink"] is JsonValue next && next.TryGetValue<string>(out var link) && !string.IsNullOrWhiteSpace(link))
+        {
+            metadata["partial"] = true;
+            if (next.ToJsonString().Length <= scalarLimit)
+                metadata["properties"] = new JsonObject { ["nextLink"] = link };
+        }
         return metadata.Count == 0 ? null : metadata;
     }
 
     private static readonly HashSet<string> MetadataFields = new(StringComparer.Ordinal)
     {
         "complete", "partial", "pagesRead", "pages", "pageFailure", "count", "totalRecords", "resultTruncated", "$skipToken",
-        "retrievedAtUtc", "source", "filter", "currencyCode",
+        "retrievedAtUtc", "source", "sourceUrl", "filter", "currencyCode",
         "nextLink", "@odata.nextLink", "sessions@odata.nextLink", "NextMarker", "_finops", "_request", "_apiVersion", "sourceEvidence",
     };
 
