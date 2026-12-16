@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using AzureFinOps.Dashboard.AI.Tools;
+using AzureFinOps.Dashboard.Infrastructure;
 
 namespace Dashboard.Tests;
 
@@ -14,6 +15,61 @@ public sealed class RetailPagingTests
         "https://prices.azure.com:443/api/retail/prices?api-version=2023-01-01-preview&currencyCode=USD&$filter=serviceName%20eq%20%27Foundry%20Models%27%20and%20armRegionName%20eq%20%27eastus2%27&$skip=1000";
 
     private static JsonNode Page(string? link) => new JsonObject { ["Items"] = new JsonArray(), ["NextPageLink"] = link };
+
+    [Fact]
+    public async Task ASecondPriceProjectionReusesOnlyTheSameLookupInTheSameTurn()
+    {
+        var requests = 0;
+        var page = new TaskCompletionSource<(int, string, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<string> Read(string currency) => AzureQueryTools.RetailAsync(
+            new Uri($"https://prices.azure.com/api/retail/prices?currencyCode={currency}&$filter=example"),
+            HttpMethod.Get, 10, true, null, default, (_, _, _) =>
+            {
+                requests++;
+                return page.Task;
+            });
+
+        using (var context = new ToolExecutionContext("chat", 101, default))
+        {
+            var first = Read("USD");
+            var parallel = Read("USD");
+            page.SetResult((200, "OK", """{"Items":[{"type":"Consumption","retailPrice":1},{"type":"Reservation","retailPrice":8}]}"""));
+            var source = await first;
+            Assert.False(EvidenceInspector.Inspect(await parallel).Fresh);
+            var retrieved = JsonNode.Parse(ResponseShaper.SplitPreamble(source).Body)!["retrievedAtUtc"]!.ToJsonString();
+            var hourly = AzureQueryTools.Crop(source, """Items.Where(x => x.type == "Consumption").Sum(x => x.retailPrice)""", null, default);
+            var term = AzureQueryTools.Crop(await Read("USD"), """Items.Where(x => x.type == "Reservation").Sum(x => x.retailPrice)""", null, default);
+            Assert.EndsWith("Query result:\n1", hourly);
+            Assert.EndsWith("Query result:\n8", term);
+            Assert.Contains("\"retrievedAtUtc\":" + retrieved, term);
+            Assert.Equal("cached", EvidenceInspector.Classify("QueryAzure", true, term).State);
+            Assert.Equal(1, requests);
+            await Read("EUR");
+            Assert.Equal(2, requests);
+        }
+        using var next = new ToolExecutionContext("chat", 101, default);
+        await Read("USD");
+        Assert.Equal(3, requests);
+    }
+
+    [Fact]
+    public async Task InvalidAndPartialPagesCannotBecomeCachedEmptyPrices()
+    {
+        using var context = new ToolExecutionContext("chat", 101, default);
+        var requests = 0;
+        Task<string> Read() => AzureQueryTools.RetailAsync(new Uri(ServiceLink), HttpMethod.Get, 1, true, null, default,
+            (_, _, _) => Task.FromResult((200, "OK", ++requests switch
+            {
+                1 => "{}",
+                2 => Page(ServiceLink).ToJsonString(),
+                _ => Page(null).ToJsonString()
+            })));
+
+        Assert.StartsWith("Error:", await Read());
+        Assert.True(EvidenceInspector.Inspect(await Read()).Partial);
+        Assert.Equal((true, true, false), EvidenceInspector.Inspect(await Read()));
+        Assert.Equal(3, requests);
+    }
 
     [Fact]
     public void FollowsTheServiceLinkWithItsExplicitDefaultPort()

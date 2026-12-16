@@ -46,6 +46,72 @@ public sealed class CostQueryCoordinatorTests
         var otherKey = CostQueryCoordinator.RequestKey("owner-b", "POST", "https://example.test/query", "{\"a\":1,\"b\":2}");
         await coordinator.ExecuteAsync("tenant", otherKey, Send, default);
         Assert.Equal(2, calls);
+        await coordinator.ExecuteAsync("tenant", firstKey, Send, default, cacheable: false);
+        Assert.Equal(3, calls);
+    }
+
+    [Fact]
+    public async Task CorrectingAProjectionOfALargeCostTableDoesNotSendThePostAgain()
+    {
+        using var coordinator = new CostQueryCoordinator();
+        var sends = 0;
+        var response = "HTTP 200 OK\nCurrent UTC time: 2026-01-01 00:00:00\nETag: \"v1\"\n" +
+            $$$"""{"properties":{"columns":[{"name":"PreTaxCost"}],"rows":[[12],[3]]},"padding":"{{{new string('x', 300_000)}}}"}""";
+        Task<string> Send(CancellationToken _) { sends++; return Task.FromResult(response); }
+        Task<string> Read(string key) => coordinator.ExecuteAsync("tenant", key, Send, default);
+        using (var context = new ToolExecutionContext("chat", 101, default))
+        {
+            var failed = AzureQueryTools.Crop(await Read("same"), "properties.rows.Sum(r => r.total)", null, default);
+            Assert.StartsWith("Error: the query failed", failed);
+            var corrected = AzureQueryTools.Crop(await Read("same"), "properties.rows.Sum(r => r.PreTaxCost)", null, default);
+            Assert.EndsWith("Query result:\n15", corrected);
+            Assert.Equal(1, sends);
+            Assert.Contains("ETag: \"v1\"", corrected);
+            Assert.Contains("\"cacheStatus\":\"cached\"", corrected);
+            Assert.False(EvidenceInspector.Inspect(corrected).Fresh);
+            await Read("different-request-or-credential");
+            Assert.Equal(2, sends);
+        }
+        using var next = new ToolExecutionContext("chat", 101, default);
+        await Read("same");
+        Assert.Equal(3, sends);
+    }
+
+    [Fact]
+    public async Task AResponseWithHeadersCannotLoseItsCacheLabelInABatch()
+    {
+        using var coordinator = new CostQueryCoordinator();
+        var calls = 0;
+        Task<string> Send(CancellationToken _)
+        {
+            calls++;
+            return Task.FromResult("HTTP 200 OK\nETag: \"v1\"\n{\"properties\":{\"rows\":[[7]]}}");
+        }
+        await coordinator.ExecuteAsync("tenant", "request", Send, default);
+        var result = await AzureQueryTools.FanOutAsync(["/a", "/b"], "POST", null, null,
+            (_, token) => coordinator.ExecuteAsync("tenant", "request", Send, token), default);
+        Assert.Equal(1, calls);
+        Assert.Contains("\"cacheStatus\":\"cached\"", result);
+        Assert.False(EvidenceInspector.Inspect(result).Fresh);
+    }
+
+    [Fact]
+    public async Task ScheduledRunsDoNotReuseInteractiveBillingEvidence()
+    {
+        using var coordinator = new CostQueryCoordinator();
+        var sends = 0;
+        Task<string> Send(CancellationToken _) { sends++; return Task.FromResult(Result); }
+        await coordinator.ExecuteAsync("tenant", "request", Send, default);
+        Assert.True(TurnExecution.TryBegin(Guid.NewGuid().ToString(), 101, null, out var turn));
+        try
+        {
+            turn.IsScheduled = true;
+            using var context = new ToolExecutionContext(turn.SessionId, 101, default);
+            var read = await coordinator.ExecuteAsync("tenant", "request", Send, default);
+            Assert.Equal(2, sends);
+            Assert.Contains("\"cacheStatus\":\"queried\"", read);
+        }
+        finally { turn.ConfirmTerminal(); await turn.FinishAsync(); }
     }
 
     [Fact]

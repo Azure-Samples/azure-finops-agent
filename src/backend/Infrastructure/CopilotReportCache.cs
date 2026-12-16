@@ -1,7 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
-using AzureFinOps.Dashboard.AI;
 using Microsoft.Extensions.Caching.Memory;
 
 namespace AzureFinOps.Dashboard.Infrastructure;
@@ -36,7 +35,7 @@ internal static partial class CopilotReportCache
     /// cannot carry the label.</summary>
     internal static string? TryGet(string key)
     {
-        if (IsScheduledRun() || !Cache.TryGetValue<Entry>(key, out var entry) || entry is null) return null;
+        if (ToolExecutionContext.Current?.Turn?.IsScheduled == true || !Cache.TryGetValue<Entry>(key, out var entry) || entry is null) return null;
         return CostQueryCoordinator.WithCacheStatus(entry.Result, "cached", entry.RetrievedUtc, default, Freshness);
     }
 
@@ -49,10 +48,6 @@ internal static partial class CopilotReportCache
             Size = result.Length * 2L + key.Length * 2L
         });
     }
-
-    private static bool IsScheduledRun() =>
-        ToolExecutionContext.Current?.SessionId is { } sessionId
-        && TurnExecution.Active.TryGetValue(sessionId, out var turn) && turn.IsScheduled;
 
     [GeneratedRegex(@"^/(v1\.0|beta)/copilot/costManagement/usageReports/(userUsageRecords|groupUsageRecords|serviceUsageRecords)(/[^/]+)?/?$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

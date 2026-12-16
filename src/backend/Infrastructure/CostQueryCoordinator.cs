@@ -4,7 +4,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using AzureFinOps.Dashboard.AI;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.IdentityModel.JsonWebTokens;
 
@@ -15,7 +14,7 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
     private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
     private readonly ConcurrentDictionary<string, TenantState> _tenants = new();
     private readonly MemoryCache _cache = new(new MemoryCacheOptions { SizeLimit = 8 * 1024 * 1024 });
-    private static readonly TimeSpan FreshLifetime = TimeSpan.FromMinutes(2);
+    internal static readonly TimeSpan FreshLifetime = TimeSpan.FromMinutes(2);
     internal static readonly TimeSpan MaximumAutomaticWait = TimeSpan.FromMinutes(5);
 
     private sealed class TenantState
@@ -25,11 +24,9 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
         internal DateTimeOffset RetryAtUtc;
     }
 
-    private sealed record CachedResponse(string Response, DateTimeOffset RetrievedUtc);
-
     internal async Task<string> ExecuteAsync(string tenantKey, string requestKey,
         Func<CancellationToken, Task<string>> send, CancellationToken cancellationToken,
-        Func<DateTimeOffset, bool, Task>? reportCooldown = null)
+        Func<DateTimeOffset, bool, Task>? reportCooldown = null, bool cacheable = true)
     {
         var tenant = _tenants.GetOrAdd(tenantKey, _ => new TenantState());
         var queued = Stopwatch.GetTimestamp();
@@ -40,10 +37,11 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
             var now = _clock.GetUtcNow();
             DateTimeOffset retryAt;
             lock (tenant.Sync) retryAt = tenant.RetryAtUtc;
-            var turn = CurrentTurn();
+            var context = ToolExecutionContext.Current;
+            var turn = context?.Turn;
             var blocked = retryAt > now || turn?.CostQueriesBlocked == true;
-            if (_cache.TryGetValue<CachedResponse>(requestKey, out var cached) && cached is not null
-                && (blocked || now - cached.RetrievedUtc <= FreshLifetime))
+            var cached = !cacheable || turn?.IsScheduled == true ? null : context?.FindRead(requestKey) ?? _cache.Get<CachedRead>(requestKey);
+            if (cached is not null && (blocked || now - cached.RetrievedUtc <= FreshLifetime))
             {
                 if (blocked && reportCooldown is not null) await reportCooldown(retryAt, false);
                 return Annotate(cached.Response, blocked ? "stale_during_cooldown" : "cached", cached.RetrievedUtc, retryAt);
@@ -76,13 +74,17 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
             now = _clock.GetUtcNow();
             if (response.StartsWith("HTTP 200 ", StringComparison.Ordinal))
             {
+                var labelled = WithCacheStatus(response, "queried", now, default, BillingFreshness);
+                if (!cacheable || labelled is null) return labelled ?? response;
                 if (response.Length <= 262144)
-                    _cache.Set(requestKey, new CachedResponse(response, now), new MemoryCacheEntryOptions
+                    _cache.Set(requestKey, new CachedRead(response, now), new MemoryCacheEntryOptions
                     {
                         AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(1),
                         Size = response.Length * 2L + requestKey.Length * 2L
                     });
-                return Annotate(response, "queried", now, default);
+                else
+                    context?.RememberRead(requestKey, response, now);
+                return labelled;
             }
             lock (tenant.Sync) retryAt = tenant.RetryAtUtc;
             return Annotate(response, "not_available", now, retryAt);
@@ -102,14 +104,11 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
             if (deadline > tenant.RetryAtUtc) tenant.RetryAtUtc = deadline;
             deadline = tenant.RetryAtUtc;
         }
-        var turn = CurrentTurn();
+        var turn = ToolExecutionContext.Current?.Turn;
         if (final) turn?.BlockCostQueries();
         if (turn is not null) turn.NextEligibleCostQueryUtc = deadline;
         return deadline;
     }
-
-    private static TurnExecution? CurrentTurn() =>
-        ToolExecutionContext.Current?.SessionId is { } sessionId && TurnExecution.Active.TryGetValue(sessionId, out var turn) ? turn : null;
 
     internal static string TenantKey(string token)
     {
@@ -171,18 +170,10 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
     /// when the body is not a JSON object and so cannot carry it.</summary>
     internal static string? WithCacheStatus(string response, string cacheStatus, DateTimeOffset retrievedUtc, DateTimeOffset retryAt, string freshness)
     {
-        var separator = response.IndexOf('\n');
-        if (separator < 0) return null;
-        var bodyStart = separator + 1;
-        if (response.AsSpan(bodyStart).StartsWith("Current UTC time: ", StringComparison.Ordinal))
-        {
-            var timestampEnd = response.IndexOf('\n', bodyStart);
-            if (timestampEnd < 0) return null;
-            bodyStart = timestampEnd + 1;
-        }
+        var (preamble, text) = ResponseShaper.SplitPreamble(response);
         try
         {
-            if (JsonNode.Parse(response[bodyStart..]) is not JsonObject body) return null;
+            if (JsonNode.Parse(text) is not JsonObject body) return null;
             body["_finops"] = JsonSerializer.SerializeToNode(new
             {
                 cacheStatus,
@@ -191,7 +182,7 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
                 freshness,
                 retryAtUtc = retryAt == default ? (DateTimeOffset?)null : retryAt
             });
-            return response[..bodyStart] + body.ToJsonString();
+            return preamble + body.ToJsonString();
         }
         catch (JsonException) { return null; }
     }

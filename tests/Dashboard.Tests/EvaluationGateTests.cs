@@ -279,6 +279,31 @@ public sealed class EvaluationGateTests
     }
 
     [Fact]
+    public void QueryTracesDistinguishNewReadsFromLocalCorrectionsWithoutPublishingArguments()
+    {
+        const string first = """{"url":"/subscriptions/{private-scope}/providers/Microsoft.CostManagement/query","method":"POST","body":{"type":"ActualCost","timeframe":"MonthToDate"},"query":"bad"}""";
+        const string corrected = """{"url":"/subscriptions/{private-scope}/providers/Microsoft.CostManagement/query","method":"post","body":{"timeframe":"MonthToDate","type":"ActualCost"},"query":"properties.rows"}""";
+        var traces = QueryTrace.Describe([
+            new("QueryAzure", true, """{"_finops":{"cacheStatus":"cached"}}""", null, corrected, 200, 201),
+            new("QueryAzure", true, "Error: the query failed: private detail", null, first, 100, 180),
+            new("QueryAzure", true, "{}", null, corrected, 300, 301),
+            new("QueryAzure", true, "{}", null, corrected.Replace("ActualCost", "AmortizedCost"), 400, 401),
+            new("QueryAzure", true, "{}", null, """{"query":"2+2"}""", 500, 501),
+            new("QueryAzure", true, "{}", null, """{"url":"https://prices.azure.com/api/retail/prices?$filter=private"}""", 600, 601)
+        ]);
+        Assert.Equal(new QueryTrace("cost", null, "projection_failed"), traces[1]);
+        Assert.Equal(new QueryTrace("cost", "reprojected", "cached"), traces[0]);
+        Assert.Equal("repeated", traces[2]!.Repeat);
+        Assert.Null(traces[3]!.Repeat);
+        Assert.Equal("calculation", traces[4]!.Source);
+        Assert.Equal("RetailPrices", traces[5]!.Source);
+        var json = JsonSerializer.Serialize(traces);
+        Assert.Contains("\"source\":\"cost\"", json);
+        Assert.DoesNotContain("private", json);
+        Assert.DoesNotContain("properties.rows", json);
+    }
+
+    [Fact]
     public void TimelineOrdersCallsByStartAndKeepsUntimedCallsVisible()
     {
         var timeline = SessionTimeline.From(Success with

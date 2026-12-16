@@ -240,6 +240,7 @@ internal static class Program
         var subscriptions = state.Subscriptions;
         var diagnostics = state.Diagnostics();
         var timeline = SessionTimeline.From(capture, state.SignedOut);
+        var queryTraces = QueryTrace.Describe(tools);
         bool Succeeded(ToolResult tool) => EvaluationGate.Succeeded(tool, state.SignedOut);
         string Bounded(string text, int limit)
         {
@@ -256,10 +257,11 @@ internal static class Program
             durationMs = capture.DurationMs,
             firstTokenMs = capture.FirstTokenMs,
             toolCount = tools.Count,
-            tools = tools.Select(tool => new
+            tools = tools.Select((tool, index) => new
             {
                 name = tool.Name,
                 success = Succeeded(tool),
+                queryTrace = queryTraces[index],
                 startMs = tool.StartedMs >= 0 ? tool.StartedMs : (long?)null,
                 durationMs = tool.StartedMs >= 0 && tool.CompletedMs >= tool.StartedMs ? tool.CompletedMs - tool.StartedMs : (long?)null,
                 executionMs = tool.ExecutionMs

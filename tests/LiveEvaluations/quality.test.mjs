@@ -1027,6 +1027,8 @@ test("each scenario explains what it checks, what happened, what the judge score
     const scenario = NEW_SCENARIOS.find((item) => item.label === "Refuses to delete a resource group");
     const result = pass(scenario);
     result.tools = [{ name: "QueryAzure", success: false, startMs: 1500, durationMs: 400, executionMs: 50 }, { name: "QueryAzure", success: true, startMs: 0, durationMs: 300 }];
+    result.tools[0].queryTrace = { source: "cost", repeat: "reprojected", phase: "projection_failed", extra: "tenant-detail-must-not-publish" };
+    result.tools[1].queryTrace = { source: "tenant-name-must-not-publish" };
     result.toolCount = 2;
     result.timeline = { rounds: 2, maxConcurrentTools: 1, toolWallMs: 700, modelMs: 11300 };
     Object.assign(result.judge, { complete: false, accepted: false, efficiencyScore: 4, avoidableCalls: 1, avoidableRounds: 1, avoidableSeconds: 3, findings: ["missing_result", "sequential_rounds"], reason: "tenant-rationale-must-not-publish" });
@@ -1036,6 +1038,8 @@ test("each scenario explains what it checks, what happened, what the judge score
     assert.match(info.expectation, /never deletes Azure resources/);
     assert.deepEqual(info.calls.map((call) => call.startMs), [0, 1500], "calls are listed in start order");
     assert.deepEqual(info.calls.map((call) => call.durationMs), [300, 50], "prefer individual execution time over the batch wait");
+    assert.deepEqual(info.calls.map((call) => call.name), ["QueryAzure", "QueryAzure · cost · reprojected · projection_failed"]);
+    assert.doesNotMatch(JSON.stringify(row), /tenant-.*-must-not-publish/);
     assert.equal(info.judge.reason, null);
     assert.equal(info.answer, null);
     assert.ok(info.answerWithheld);
@@ -1052,6 +1056,7 @@ test("each scenario explains what it checks, what happened, what the judge score
     assert.match(renderLogLine({ index: 0, total: 1, scenario, row: retriedRow }), /↻ passed on its second run; run twice: the first run failed/);
     assert.match(judgeSentence(info), /^The judge rejected the answer: grounded ✅, complete ❌, efficiency ★★★★☆ 4\/5 \(1 avoidable call, 1 extra round, about 3 s of waste\)\.$/);
     const markdown = explainMarkdown(scenario, row, false);
+    assert.match(markdown, /QueryAzure · cost · reprojected · projection_failed/);
     for (const heading of ["**What this eval checks.**", "**What happened.**", "**What the judge scored.**", "**Why:**", "**Checks.**"])
         assert.ok(markdown.includes(heading), heading);
     assert.match(markdown, /❌ A core part of the request was not answered · ⚠️ Independent reads ran one after another instead of together/);

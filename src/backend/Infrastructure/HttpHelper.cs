@@ -159,7 +159,8 @@ public static partial class HttpHelper
         return await CostQueries.ExecuteAsync(CostQueryCoordinator.TenantKey(token),
             CostQueryCoordinator.RequestKey(token, (method ?? HttpMethod.Get).Method, url, jsonBody), Send, cancellation.Token,
             (retryAt, willRetry) => ReportRetryAsync(CurrentRetryReporter(), new(0, Math.Max(0, (retryAt - DateTimeOffset.UtcNow).TotalSeconds),
-                url, telemetryPrefix, 429, retryAt, willRetry)));
+                url, telemetryPrefix, 429, retryAt, willRetry)),
+            cacheable: method == HttpMethod.Post && readOnlyPost && IsCostManagementUrl(url));
     }
 
     private static Func<RetryNotice, Task>? CurrentRetryReporter()

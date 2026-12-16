@@ -544,6 +544,17 @@ export function renderSummary(
     return Buffer.byteLength(text) <= SUMMARY_BYTE_BUDGET ? text : build(true);
 }
 
+const querySources = new Set(["Arm", "Graph", "LogAnalytics", "Storage", "RetailPrices", "GitHub", "PublicWeb", "cost", "inventory", "mixed", "calculation"]);
+
+function publicQueryTrace(trace) {
+    if (!querySources.has(trace?.source)) return null;
+    return {
+        source: trace.source,
+        repeat: ["reprojected", "repeated"].includes(trace.repeat) ? trace.repeat : null,
+        phase: ["projection_failed", "preflight", "schema", "cached"].includes(trace.phase) ? trace.phase : null,
+    };
+}
+
 export function publishableResult(result, publishAnswers) {
     if (!result || typeof result !== "object" || Array.isArray(result))
         return null;
@@ -570,6 +581,7 @@ export function publishableResult(result, publishAnswers) {
                   startMs: Number.isFinite(tool?.startMs) ? tool.startMs : null,
                   durationMs: Number.isFinite(tool?.durationMs) ? tool.durationMs : null,
                   executionMs: Number.isFinite(tool?.executionMs) ? tool.executionMs : null,
+                  queryTrace: tool?.name === "QueryAzure" ? publicQueryTrace(tool.queryTrace) : null,
               }))
             : [],
         timeline: {

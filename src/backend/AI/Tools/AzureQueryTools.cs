@@ -42,7 +42,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     private static readonly HttpClient RetailHttp = new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
 
     internal const string ToolDescription = """
-        The one tool for every API. You author url, method and body; the host picks the credential from the exact host (the signed-in user's delegated token, so their RBAC and consent are the boundary). Nothing is stored between calls. A response up to 32 KB returns in full; a larger one returns its schema instead (the C# shape inferred from its JSON: property names, types, item counts and sample values), so repeat the request with query to receive only what you need. CSV and XML become JSON, and column/row tables (Cost Management, Log Analytics, Resource Graph table format, CSV reports and exports) become lists of row objects read by column name (r.PreTaxCost); HTML and other text become lines (it.lines). The Current UTC time line (or retrievedAtUtc) is the retrieval time, not the source's data-as-of time.
+        The one tool for every API. You author url, method and body; the host picks the credential from the exact host (the signed-in user's delegated token, so their RBAC and consent are the boundary). Projections are stateless. Identical billing and retail reads can reuse an in-memory source response, labelled cached at its original retrieval time. A response up to 32 KB returns in full; a larger one returns its schema instead (the C# shape inferred from its JSON: property names, types, item counts and sample values), so repeat the request with query to receive only what you need. CSV and XML become JSON, and column/row tables (Cost Management, Log Analytics, Resource Graph table format, CSV reports and exports) become lists of row objects read by column name (r.PreTaxCost); HTML and other text become lines (it.lines). The Current UTC time line (or retrievedAtUtc) is the retrieval time, not the source's data-as-of time.
         query is a C# LINQ expression (Dynamic LINQ) over the response root it, evaluated by the host; only its JSON result returns (up to 48 KB), beside the response's own coverage fields (complete, pagesRead, _finops). Example: value.Where(x => x.location == "eastus").Select(x => new { x.name, size = x.properties.hardwareProfile.vmSize }).OrderBy(x => x.name).Take(50). Use Where, Select, SelectMany, GroupBy (g.Key, g.Sum(...), g.Count()), OrderBy/OrderByDescending, Skip/Take, Distinct, Count, Sum, Average, Min, Max, Any, All and FirstOrDefault, with string methods (Contains, StartsWith, ToLower, Substring), Math and DateTime. Member names are case-sensitive and spelled as the schema shows them (@odata.nextLink is _odata_nextLink); numbers are double? (write x.cost ?? 0 in arithmetic, Math.Round(x.cost ?? 0, 2) for money); tags and other keyed objects are dictionaries (x.tags["env"], or m.Select(p => new { p.Key, p.Value.threshold }) when an object's keys are data); reads are as forgiving as JSON: a member missing from this response, a missing key and anything read through null are null, an empty list is empty, and the result names the members that were absent; inside a nested lambda the response root is root (root.value.Count()), and the root it is one object, so count or iterate one of its lists (value.Count()), never it itself. Only JSON boolean members are bool? and are compared (x.enabled == true); string tests such as Contains and StartsWith already return bool, so negate them with ! alone: a negated test compared with false cancels the ! and keeps exactly the rows it meant to drop, so the host rejects it before sending. When you know the API's shape, pass query on the first call so one call returns only what you need. Several urls of the same kind (one per region, subscription or scope), one per line and at most 50, are one call: all GET, or all POST with one body sent to each (one Cost Management query per subscription). query runs on each response and results return in url order; combine instead runs once over all responses (responses[i] is url i's response root, null when it failed), so totals, merges and comparisons across them come from the same call. Compute every total, count, share, ranking, difference and date span in query or combine rather than by reading rows or doing arithmetic yourself; query without url is a calculator for a few figures copied exactly from earlier results (new { monthly = Math.Round(0.192 * 730 * 3, 2) }) and sends no request, never for whole tables, which the request itself with query or combine recomputes faster. A query error returns the schema instead of data; correct the query and repeat the request.
         Endpoints and where to look up their contracts (look it up instead of guessing: a failed call does not answer the question; read the learn.microsoft.com references below with microsoft_docs_fetch):
         - Azure Resource Manager: url is an ARM path starting with / (https://management.azure.com is implied). Covers Cost Management, Consumption, Billing, Advisor, Resource Graph, Compute, Monitor, Policy, Network, Resource Health and every provider. Leave api-version out of reads: the host sends the newest stable version ARM names for the resource type and reports it in the root _apiVersion. A provider's resource types, which name its operations: GET /providers/{namespace}. Schemas: the official OpenAPI specs; list folders and versions with https://api.github.com/repos/Azure/azure-rest-api-specs/contents/specification/{service}/resource-manager, then read the spec JSON on raw.githubusercontent.com with query over its paths and definitions. Reference: https://learn.microsoft.com/rest/api/{service}/.
@@ -270,11 +270,11 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             {
                 var text = Crop(await send(url, cancellationToken), query, (schemas, index + 1), cancellationToken);
                 var evidence = EvidenceInspector.Inspect(text);
-                return (Text: text, evidence.Success, evidence.Partial);
+                return (Text: text, evidence.Success, evidence.Partial, evidence.Fresh);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                return (Text: "Error: " + exception.Message, Success: false, Partial: false);
+                return (Text: "Error: " + exception.Message, Success: false, Partial: false, Fresh: false);
             }
             finally { gate.Release(); }
         }));
@@ -288,6 +288,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             : $"{urls.Length} requests succeeded; results follow in url order.\n");
         // Inline bodies in a batch aren't a JSON document and have no Coverage line for the inspector to re-read.
         if (partial > 0) result.Append($"PARTIAL RESULT: {partial} of {urls.Length} requests returned incomplete evidence.\n");
+        if (outputs.Any(output => output.Success && !output.Fresh)) result.Append("Coverage: {\"freshness\":\"unknown\"}\n");
         for (var index = 0; index < urls.Length; index++)
         {
             var output = outputs[index].Text;
@@ -359,7 +360,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
 
     /// <summary>
     /// What the model receives from one response: failures verbatim; with query, only the query's result beside the
-    /// response's coverage fields; without it, a small response whole or a large one's schema. Nothing is stored.
+    /// response's coverage fields; without it, a small response whole or a large one's schema. No projection is retained.
     /// </summary>
     internal static string Crop(string response, string? query, (ConcurrentDictionary<Type, int> Seen, int Index)? schemas, CancellationToken cancellationToken)
     {
@@ -714,8 +715,9 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         catch (JsonException) { return false; }
     }
 
-    private static async Task<string> RetailAsync(Uri uri, HttpMethod method, int maxPages, bool timestamp,
-        Activity? activity, CancellationToken cancellationToken)
+    internal static async Task<string> RetailAsync(Uri uri, HttpMethod method, int maxPages, bool timestamp,
+        Activity? activity, CancellationToken cancellationToken,
+        Func<string, Activity?, CancellationToken, Task<(int Status, string Reason, string Body)>>? fetchPage = null)
     {
         if (method != HttpMethod.Get)
             return "HTTP 405 MethodNotAllowed\nThe Retail Prices API is GET only. No request was sent.";
@@ -730,22 +732,48 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         if (currency.Length != 3 || !currency.All(char.IsAsciiLetter))
             return "HTTP 400 BadRequest\ncurrencyCode must be a three-letter ISO code. No request was sent.";
 
+        var first = BuildRetailUrl(query, filter, currency);
+        var key = CostQueryCoordinator.RequestKey("", "GET", first, JsonSerializer.Serialize(new { maxPages, timestamp }));
+        var context = ToolExecutionContext.Current;
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, context?.CancellationToken ?? default);
+        var gate = context?.PriceReads.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
+        if (gate is not null) await gate.WaitAsync(cancellation.Token);
+        try
+        {
+            cancellation.Token.ThrowIfCancellationRequested();
+            if (context?.FindRead(key) is { } cached && CostQueryCoordinator.WithCacheStatus(cached.Response,
+                "cached", cached.RetrievedUtc, default, "Reused the same Retail Prices lookup this turn; the retrieval time is unchanged.") is { } reused)
+                return reused;
+
+            var (response, retrieved) = await ReadRetailPagesAsync(first, filter, currency, maxPages, timestamp, activity,
+                cancellation.Token, fetchPage ?? FetchRetailPageAsync);
+            if (retrieved is { } at) context?.RememberRead(key, response, at);
+            return response;
+        }
+        finally { gate?.Release(); }
+    }
+
+    private static async Task<(string Response, DateTimeOffset? CacheableAt)> ReadRetailPagesAsync(
+        string first, string filter, string currency, int maxPages, bool timestamp, Activity? activity,
+        CancellationToken cancellationToken, Func<string, Activity?, CancellationToken, Task<(int Status, string Reason, string Body)>> fetchPage)
+    {
         JsonArray items = [];
-        var next = BuildRetailUrl(query, filter, currency);
+        string? next = first;
         var pages = 0;
         var unfollowed = false;
         for (; next is not null && pages < maxPages; pages++)
         {
-            var (status, reason, body) = await FetchRetailPageAsync(next, activity, cancellationToken);
+            var (status, reason, body) = await fetchPage(next, activity, cancellationToken);
             if (status is < 200 or >= 300)
-                return $"HTTP {status} {reason}\n{(body.Length > 800 ? body[..800] : body)}";
+                return ($"HTTP {status} {reason}\n{(body.Length > 800 ? body[..800] : body)}", null);
             var root = JsonNode.Parse(body);
-            if (root?["Items"] is JsonArray pageItems)
-                foreach (var item in pageItems.ToArray())
-                {
-                    pageItems.Remove(item);
-                    items.Add(item);
-                }
+            if (root is not JsonObject page || page["Items"] is not JsonArray pageItems)
+                return ("Error: the Retail Prices API returned no Items list. Prices are unknown.", null);
+            foreach (var item in pageItems.ToArray())
+            {
+                pageItems.Remove(item);
+                items.Add(item);
+            }
             (next, unfollowed) = RetailNextPage(root);
         }
         activity?.SetTag("pricing.pages", pages);
@@ -766,7 +794,8 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         if (unfollowed)
             result["pageFailure"] = "The next page link was not a prices.azure.com retail prices URL and was not followed; coverage is partial.";
         result["Items"] = items;
-        return "HTTP 200 OK\n" + (timestamp ? ResponseShaper.TimestampLine() : "") + result.ToJsonString();
+        var response = "HTTP 200 OK\n" + (timestamp ? ResponseShaper.TimestampLine() : "") + result.ToJsonString();
+        return (response, next is null && !unfollowed ? retrieved : null);
     }
 
     /// <summary>
@@ -802,13 +831,12 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
 
     private static async Task<(int Status, string Reason, string Body)> FetchRetailPageAsync(string url, Activity? activity, CancellationToken cancellationToken)
     {
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, ToolExecutionContext.Current?.CancellationToken ?? CancellationToken.None);
         for (var attempt = 1; ; attempt++)
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             request.Headers.UserAgent.ParseAdd("FinOps-Dashboard/1.0");
-            using var response = await RetailHttp.SendAsync(request, cancellation.Token);
-            var body = await response.Content.ReadAsStringAsync(cancellation.Token);
+            using var response = await RetailHttp.SendAsync(request, cancellationToken);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
             var status = (int)response.StatusCode;
             if (status is not (429 or >= 500) || attempt == RetailAttempts)
                 return (status, response.ReasonPhrase ?? response.StatusCode.ToString(), body);
@@ -823,7 +851,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
                 try { await report(new(attempt, waitSeconds, url, "pricing", status)); }
                 catch (Exception ex) { HttpHelper.Logger?.LogWarning(ex, "SSE cooling_down emit failed for pricing attempt={Attempt}", attempt); }
             }
-            await Task.Delay(TimeSpan.FromSeconds(waitSeconds), cancellation.Token);
+            await Task.Delay(TimeSpan.FromSeconds(waitSeconds), cancellationToken);
         }
     }
 
