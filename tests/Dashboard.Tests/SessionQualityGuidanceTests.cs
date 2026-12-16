@@ -352,6 +352,8 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("the owners and sponsors of an agent identity in Microsoft Entra Agent ID", Prompt);
         Assert.Contains("the source administrator's concrete setup, the admin center connection steps, sync and verification", Prompt);
         Assert.Contains("read the relevant procedure URLs below directly with microsoft_docs_fetch", Prompt);
+        Assert.Contains("filter Agents without owners, select a supported shared agent, Assign new owner, choose a person, Assign and recheck Owner", Prompt);
+        Assert.Contains("Where neither assignment procedure applies, propose recording a responsible person against each source agent", Prompt);
         Assert.Contains("https://learn.microsoft.com/microsoft-agent-365/admin/agent-actions", Prompt);
         Assert.Contains("https://learn.microsoft.com/microsoft-agent-365/admin/agent-shadow-ai", Prompt);
     }

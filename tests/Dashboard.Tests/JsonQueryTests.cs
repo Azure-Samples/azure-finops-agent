@@ -149,12 +149,13 @@ public sealed class JsonQueryTests
     [Fact]
     public void ToolCatalogExamplesRun()
     {
-        const string retail = """{"Items":[{"productName":"Virtual Machines Dsv5 Series","meterName":"D2s v5","unitPrice":0.096,"unitOfMeasure":"1 Hour","currencyCode":"USD","armSkuName":"Standard_D2s_v5"}],"sourceUrl":"https://prices.azure.com/api/retail/prices","retrievedAtUtc":"2026-01-01T00:00:00Z","pages":1,"complete":true}""";
+        const string retail = """{"Items":[{"productName":"Virtual Machines Dsv5 Series","meterName":"D2s v5","unitPrice":0.096,"unitOfMeasure":"1 Hour","currencyCode":"USD","armSkuName":"Standard_D2s_v5"}],"sourceUrl":"https://prices.azure.com/api/retail/prices","retrievedAtUtc":"2026-01-01T00:00:00Z","citation":"Azure Retail Prices API, 1 Jan 2026, 00:00 UTC","pages":1,"complete":true}""";
         Assert.Equal("""[{"productName":"Virtual Machines Dsv5 Series","meterName":"D2s v5","unitPrice":0.096,"unitOfMeasure":"1 Hour","currencyCode":"USD"}]""",
             Run(retail, "Items.Select(i => new { i.productName, i.meterName, unitPrice = Math.Round(i.unitPrice ?? 0, 4), i.unitOfMeasure, i.currencyCode }).Take(20)"));
         var quote = AzureQueryTools.Crop("HTTP 200 OK\n" + retail, "Items.Select(i => Math.Round((i.unitPrice ?? 0) * 730, 2))", null, CancellationToken.None);
         Assert.Contains("https://prices.azure.com/api/retail/prices", quote);
         Assert.Contains("2026-01-01T00:00:00Z", quote);
+        Assert.Contains("Azure Retail Prices API, 1 Jan 2026, 00:00 UTC", quote);
         Assert.EndsWith("Query result:\n[70.08]", quote);
 
         const string usages = """{"value":[{"name":{"value":"cores","localizedValue":"Total Regional vCPUs"},"currentValue":8,"limit":100,"unit":"Count"},{"name":{"value":"standardDSv5Family","localizedValue":"Standard DSv5 Family vCPUs"},"currentValue":4,"limit":50,"unit":"Count"}]}""";

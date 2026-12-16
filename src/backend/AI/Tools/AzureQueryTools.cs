@@ -761,11 +761,13 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         }
         activity?.SetTag("pricing.pages", pages);
         activity?.SetTag("pricing.rows", items.Count);
+        var retrieved = DateTimeOffset.UtcNow;
         var result = new JsonObject
         {
             ["source"] = "Azure Retail Prices API",
             ["sourceUrl"] = "https://prices.azure.com/api/retail/prices",
-            ["retrievedAtUtc"] = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
+            ["retrievedAtUtc"] = retrieved.ToString("O", CultureInfo.InvariantCulture),
+            ["citation"] = "Azure Retail Prices API, " + retrieved.ToString("d MMM yyyy, HH:mm 'UTC'", CultureInfo.InvariantCulture),
             ["filter"] = filter,
             ["currencyCode"] = currency,
             ["pages"] = pages,

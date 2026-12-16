@@ -107,6 +107,7 @@ Before manually testing a fresh consent flow, revoke existing grants for the tes
 
 ## Tool patterns
 
+- The Retail Prices response's plain-text `citation` and `retrievedAtUtc` use one UTC reading. It is live API evidence, not a web page to open or a signal of full coverage. A price-only answer needs no further search.
 - Resource Graph POST paging is not GET pagination: keep `count`, `totalRecords`, `resultTruncated` and `$skipToken` with cropped and combined results. A page with a continuation, fewer rows than the total or explicit truncation is partial even when every request succeeded. Prefer server-side aggregation to paging.
 - For a month-to-date comparison, split Daily cost rows into two explicit day ranges and exclude the days between them. Test alternative tag keys with identical windows and grouping per key, not a whole-span total for the second key. Choose one allocation for both periods; never add two views of the same cost. A Cost Management POST's `properties.nextLink` marks partial evidence even after cropping.
 - For reconciliation guidance, look up the invoice terms and Cost Management data on Microsoft Learn together; read a tenant's actual bill only when requested. For currently running pay-as-you-go VMs, match live inventory to OnDemand compute charges by resource ID. Keep annual, continuous-use retail savings by SKU, region and term separate from savings over the observed billing period.
