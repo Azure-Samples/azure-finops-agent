@@ -41,7 +41,8 @@ internal static partial class CopilotReportCache
 
     internal static void Store(string key, string result, DateTimeOffset retrievedUtc)
     {
-        if (!result.StartsWith("HTTP 200 ", StringComparison.Ordinal) || result.Length > 262144) return;
+        if (ToolExecutionContext.Current?.Turn?.IsScheduled == true
+            || !result.StartsWith("HTTP 200 ", StringComparison.Ordinal) || result.Length > 262144) return;
         Cache.Set(key, new Entry(result, retrievedUtc), new MemoryCacheEntryOptions
         {
             AbsoluteExpirationRelativeToNow = Lifetime,

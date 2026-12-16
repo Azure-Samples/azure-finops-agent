@@ -759,6 +759,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     {
         JsonArray items = [];
         string? next = first;
+        var visited = new HashSet<string>(StringComparer.Ordinal) { first };
         var pages = 0;
         var unfollowed = false;
         for (; next is not null && pages < maxPages; pages++)
@@ -766,6 +767,8 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             var (status, reason, body) = await fetchPage(next, activity, cancellationToken);
             if (status is < 200 or >= 300)
                 return ($"HTTP {status} {reason}\n{(body.Length > 800 ? body[..800] : body)}", null);
+            if (status != 200)
+                return ($"Error: the Retail Prices API returned HTTP {status} instead of a complete page. Prices are unknown.", null);
             var root = JsonNode.Parse(body);
             if (root is not JsonObject page || page["Items"] is not JsonArray pageItems)
                 return ("Error: the Retail Prices API returned no Items list. Prices are unknown.", null);
@@ -775,6 +778,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
                 items.Add(item);
             }
             (next, unfollowed) = RetailNextPage(root);
+            if (next is not null && !visited.Add(next)) (next, unfollowed) = (null, true);
         }
         activity?.SetTag("pricing.pages", pages);
         activity?.SetTag("pricing.rows", items.Count);
@@ -792,7 +796,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             ["count"] = items.Count,
         };
         if (unfollowed)
-            result["pageFailure"] = "The next page link was not a prices.azure.com retail prices URL and was not followed; coverage is partial.";
+            result["pageFailure"] = "The next page link was invalid or repeated and was not followed; coverage is partial.";
         result["Items"] = items;
         var response = "HTTP 200 OK\n" + (timestamp ? ResponseShaper.TimestampLine() : "") + result.ToJsonString();
         return (response, next is null && !unfollowed ? retrieved : null);
@@ -805,10 +809,11 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     /// </summary>
     internal static (string? Next, bool Unfollowed) RetailNextPage(JsonNode? root)
     {
-        if (root?["NextPageLink"] is not JsonValue value || !value.TryGetValue<string>(out var text) || string.IsNullOrWhiteSpace(text))
-            return (null, false);
+        if (root?["NextPageLink"] is not { } next) return (null, false);
+        if (next is not JsonValue value || !value.TryGetValue<string>(out var text)) return (null, true);
+        if (string.IsNullOrWhiteSpace(text)) return (null, false);
         return Uri.TryCreate(text, UriKind.Absolute, out var link) && link.Scheme == Uri.UriSchemeHttps && link.IsDefaultPort
-            && link.UserInfo.Length == 0 && link.IdnHost.Equals("prices.azure.com", StringComparison.OrdinalIgnoreCase)
+            && link.UserInfo.Length == 0 && link.Fragment.Length == 0 && link.IdnHost.Equals("prices.azure.com", StringComparison.OrdinalIgnoreCase)
             && link.AbsolutePath.TrimEnd('/').Equals("/api/retail/prices", StringComparison.OrdinalIgnoreCase)
                 ? (link.AbsoluteUri, false)
                 : (null, true);

@@ -58,17 +58,40 @@ public sealed class RetailPagingTests
         using var context = new ToolExecutionContext("chat", 101, default);
         var requests = 0;
         Task<string> Read() => AzureQueryTools.RetailAsync(new Uri(ServiceLink), HttpMethod.Get, 1, true, null, default,
-            (_, _, _) => Task.FromResult((200, "OK", ++requests switch
+            (_, _, _) => Task.FromResult(++requests switch
             {
-                1 => "{}",
-                2 => Page(ServiceLink).ToJsonString(),
-                _ => Page(null).ToJsonString()
-            })));
+                1 => (200, "OK", "{}"),
+                2 => (206, "Partial Content", Page(null).ToJsonString()),
+                3 => (200, "OK", """{"Items":[],"NextPageLink":false}"""),
+                4 => (200, "OK", Page(ServiceLink).ToJsonString()),
+                _ => (200, "OK", Page(null).ToJsonString())
+            }));
 
         Assert.StartsWith("Error:", await Read());
+        Assert.StartsWith("Error:", await Read());
+        Assert.True(EvidenceInspector.Inspect(await Read()).Partial);
         Assert.True(EvidenceInspector.Inspect(await Read()).Partial);
         Assert.Equal((true, true, false), EvidenceInspector.Inspect(await Read()));
-        Assert.Equal(3, requests);
+        Assert.Equal(5, requests);
+    }
+
+    [Fact]
+    public async Task ARepeatedContinuationDoesNotReadAndCountTheSamePricesTwice()
+    {
+        var calls = 0;
+        var response = await AzureQueryTools.RetailAsync(new Uri(ServiceLink), HttpMethod.Get, 10, true, null, default,
+            (_, _, _) =>
+            {
+                calls++;
+                return Task.FromResult((200, "OK", new JsonObject
+                {
+                    ["Items"] = new JsonArray(new JsonObject { ["retailPrice"] = calls }),
+                    ["NextPageLink"] = ServiceLink
+                }.ToJsonString()));
+            });
+        Assert.Equal(2, calls);
+        Assert.True(EvidenceInspector.Inspect(response).Partial);
+        Assert.EndsWith("Query result:\n2", AzureQueryTools.Crop(response, "Items.Count()", null, default));
     }
 
     [Fact]

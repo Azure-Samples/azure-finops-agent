@@ -96,7 +96,7 @@ public sealed class CostQueryCoordinatorTests
     }
 
     [Fact]
-    public async Task ScheduledRunsDoNotReuseInteractiveBillingEvidence()
+    public async Task ScheduledRunsNeitherReuseNorPopulateTheInteractiveBillingCache()
     {
         using var coordinator = new CostQueryCoordinator();
         var sends = 0;
@@ -110,8 +110,14 @@ public sealed class CostQueryCoordinatorTests
             var read = await coordinator.ExecuteAsync("tenant", "request", Send, default);
             Assert.Equal(2, sends);
             Assert.Contains("\"cacheStatus\":\"queried\"", read);
+            await coordinator.ExecuteAsync("tenant", "scheduled-only", Send, default);
+            CopilotReportCache.Store(turn.SessionId, Result, DateTimeOffset.UtcNow);
         }
         finally { turn.ConfirmTerminal(); await turn.FinishAsync(); }
+        Assert.Null(CopilotReportCache.TryGet(turn.SessionId));
+        var interactive = await coordinator.ExecuteAsync("tenant", "scheduled-only", Send, default);
+        Assert.Contains("\"cacheStatus\":\"queried\"", interactive);
+        Assert.Equal(4, sends);
     }
 
     [Fact]

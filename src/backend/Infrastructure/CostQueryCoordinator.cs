@@ -40,7 +40,8 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
             var context = ToolExecutionContext.Current;
             var turn = context?.Turn;
             var blocked = retryAt > now || turn?.CostQueriesBlocked == true;
-            var cached = !cacheable || turn?.IsScheduled == true ? null : context?.FindRead(requestKey) ?? _cache.Get<CachedRead>(requestKey);
+            cacheable = cacheable && turn?.IsScheduled != true;
+            var cached = cacheable ? context?.FindRead(requestKey) ?? _cache.Get<CachedRead>(requestKey) : null;
             if (cached is not null && (blocked || now - cached.RetrievedUtc <= FreshLifetime))
             {
                 if (blocked && reportCooldown is not null) await reportCooldown(retryAt, false);
