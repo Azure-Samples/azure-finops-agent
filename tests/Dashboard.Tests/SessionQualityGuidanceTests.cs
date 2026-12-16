@@ -87,6 +87,9 @@ public sealed class SessionQualityGuidanceTests
     [InlineData("never whole tables, since repeating the request with query or combine recomputes many rows faster than retyping them")]
     // Guidance answers searched or read pages one round at a time.
     [InlineData("three products are three searches in the first response, never one now and another later")]
+    [InlineData("directly with microsoft_docs_fetch instead of searching for them")]
+    [InlineData("https://learn.microsoft.com/azure/cost-management-billing/costs/customize-cost-analysis-views")]
+    [InlineData("Do not assume the user's agreement. Cite the pages read and answer directly without a hosted search")]
     [InlineData("never a third round, a reworded search, a page reached through another page's links")]
     [InlineData("A broad product overview is not enough to say a field is absent")]
     [InlineData("use \"unconfirmed\" only when the required source could not be read")]
