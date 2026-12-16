@@ -317,6 +317,23 @@ public sealed class SessionQualityGuidanceTests
     public void PromptNoLongerPricesAMoveOnTheResourcesWholeCost() =>
         Assert.DoesNotContain("that actual cost is the resource's whole cost", Prompt);
 
+    [Fact]
+    public void ReservationCoverageAndSpendComeFromTheSameGroupedRows()
+    {
+        Assert.Contains("sum PreTaxCost, filter MeterCategory to Virtual Machines and group by ResourceId and PricingModel", Prompt);
+        Assert.Contains("This needs no usage-hour count, second cost query or other period", Prompt);
+        Assert.Contains("retailPrice covers the full reservationTerm", AzureQueryTools.ToolDescription);
+        const string response = """
+            HTTP 200 OK
+            {"properties":{"columns":[{"name":"PreTaxCost"},{"name":"ResourceId"},{"name":"PricingModel"},{"name":"Currency"}],
+            "rows":[[25,"vm-a","OnDemand","EUR"],[5,"vm-a","Reservation","EUR"],[8,"vm-b","Spot","EUR"]]}}
+            """;
+        var result = AzureQueryTools.Crop(response, "properties.rows", null, CancellationToken.None);
+        Assert.Contains("\"PricingModel\":\"Reservation\"", result);
+        Assert.Contains("\"PricingModel\":\"Spot\"", result);
+        Assert.Contains("""{"PreTaxCost":25,"ResourceId":"vm-a","PricingModel":"OnDemand","Currency":"EUR"}""", result);
+    }
+
     // The deployment gate failed a tag audit whose answer the judge accepted: its second call, in a round of its own,
     // was counted as a repeat of a result it already had (15 December 2026). Nothing told the model where a Resource
     // Graph response keeps its rows, so a query could not go out with the request.
