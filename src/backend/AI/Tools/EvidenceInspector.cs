@@ -53,6 +53,19 @@ internal static partial class EvidenceInspector
         return new(retried ? "recovered" : "complete");
     }
 
+    private static bool IncompletePage(JsonElement element)
+    {
+        if (element.TryGetProperty("$skipToken", out var token) && token.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(token.GetString())) return true;
+        if (!element.TryGetProperty("resultTruncated", out var truncated)) return false;
+        if (truncated.ValueKind == JsonValueKind.True || truncated.ValueKind == JsonValueKind.String
+            && string.Equals(truncated.GetString(), "true", StringComparison.OrdinalIgnoreCase)) return true;
+        // Resource Graph can return only one page even with resultTruncated="false".
+        return element.TryGetProperty("totalRecords", out var total) && total.ValueKind == JsonValueKind.Number
+            && element.TryGetProperty("count", out var count) && count.ValueKind == JsonValueKind.Number
+            && total.TryGetInt64(out var totalRows) && count.TryGetInt64(out var rows) && rows < totalRows;
+    }
+
     internal static (bool Success, bool Fresh, bool Partial) Inspect(string text)
     {
         var success = !string.IsNullOrWhiteSpace(text) && !text.StartsWith("Error", StringComparison.OrdinalIgnoreCase)
@@ -69,6 +82,7 @@ internal static partial class EvidenceInspector
                 return;
             }
             if (element.ValueKind != JsonValueKind.Object) return;
+            if (IncompletePage(element)) partial = true;
             foreach (var property in element.EnumerateObject())
             {
                 var value = property.Value;

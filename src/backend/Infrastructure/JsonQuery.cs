@@ -860,7 +860,8 @@ internal static partial class JsonQuery
     {
         if (result is null or string || result is not IEnumerable sequence)
         {
-            var node = JsonSerializer.SerializeToNode(Plain(result), Plain(result)?.GetType() ?? typeof(object), ResultJson);
+            var value = Plain(result);
+            var node = JsonSerializer.SerializeToNode(value, value?.GetType() ?? typeof(object), ResultJson);
             var single = node?.ToJsonString() ?? "null";
             if (single.Length <= maxCharacters) return (single, null);
             return Shrink(node!, maxCharacters) is { } cut
@@ -876,7 +877,8 @@ internal static partial class JsonQuery
             total++;
             if (text.Length >= maxCharacters) continue;
             var before = _notNumbers;
-            var json = JsonSerializer.Serialize(Plain(item), Plain(item)?.GetType() ?? typeof(object), ResultJson);
+            var value = Plain(item);
+            var json = JsonSerializer.Serialize(value, value?.GetType() ?? typeof(object), ResultJson);
             if (text.Length + json.Length > maxCharacters)
             {
                 _notNumbers = before;
@@ -935,7 +937,8 @@ internal static partial class JsonQuery
 
     private static readonly HashSet<string> MetadataFields = new(StringComparer.Ordinal)
     {
-        "complete", "partial", "pagesRead", "pages", "pageFailure", "count", "retrievedAtUtc", "source", "filter", "currencyCode",
+        "complete", "partial", "pagesRead", "pages", "pageFailure", "count", "totalRecords", "resultTruncated", "$skipToken",
+        "retrievedAtUtc", "source", "filter", "currencyCode",
         "nextLink", "@odata.nextLink", "sessions@odata.nextLink", "NextMarker", "_finops", "_request", "_apiVersion", "sourceEvidence",
     };
 
@@ -967,7 +970,6 @@ internal static partial class JsonQuery
                 yield return item;
             }
         }
-
     }
 
     // Only data access, LINQ operators and plain value helpers are callable; every LINQ source is metered.

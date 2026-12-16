@@ -7,7 +7,7 @@ public sealed record EvaluationCase(string Id, string Question, string Rubric, s
     string[] ForbiddenTools, int MaxToolCalls = 20, int MaxDurationSeconds = 180, bool SignedOut = false);
 
 public sealed record ToolResult(string Name, bool Success, string Result, string? Error, string Arguments = "",
-    long StartedMs = -1, long CompletedMs = -1);
+    long StartedMs = -1, long CompletedMs = -1, long? ExecutionMs = null);
 
 public sealed record RunCapture(string Answer, ToolResult[] Tools, bool Terminal, string[] Errors,
     long DurationMs, long? FirstTokenMs, string[]? VisibleOutputs = null, string HostContext = "",

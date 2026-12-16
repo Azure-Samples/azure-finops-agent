@@ -229,7 +229,7 @@ public sealed class EvaluationGateTests
             Tools =
             [
                 new("QueryAzure", true, "{}", null, "{\"url\":\"/a\"}", 1000, 3000),
-                new("QueryAzure", true, "HTTP 403 Forbidden\n{}", null, "{\"url\":\"/b\"}", 1500, 2500),
+                new("QueryAzure", true, "HTTP 403 Forbidden\n{}", null, "{\"url\":\"/b\"}", 1500, 3000, ExecutionMs: 50),
                 new("QueryAzure", true, "{}", null, "{\"query\":\"new { total = 1 + 2 }\"}", 4000, 5000)
             ]
         };
@@ -272,8 +272,10 @@ public sealed class EvaluationGateTests
         Assert.Equal(["/a", "/b", "new { total = 1 + 2 }"], tools.Select(tool => JsonDocument.Parse(tool.GetProperty("arguments").GetString()!).RootElement.EnumerateObject().First().Value.GetString()));
         Assert.Equal([true, false, true], tools.Select(tool => tool.GetProperty("succeeded").GetBoolean()));
         Assert.Equal(1.5, tools[1].GetProperty("startSeconds").GetDouble());
-        Assert.Equal(2.5, tools[1].GetProperty("endSeconds").GetDouble());
-        Assert.Equal(1, tools[1].GetProperty("durationSeconds").GetDouble());
+        Assert.Equal(3, tools[1].GetProperty("endSeconds").GetDouble());
+        Assert.Equal(1.5, tools[1].GetProperty("durationSeconds").GetDouble());
+        Assert.Equal(0.05, tools[1].GetProperty("executionSeconds").GetDouble());
+        Assert.Equal(JsonValueKind.Null, tools[0].GetProperty("executionSeconds").ValueKind);
     }
 
     [Fact]

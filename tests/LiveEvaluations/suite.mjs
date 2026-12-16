@@ -569,6 +569,7 @@ export function publishableResult(result, publishAnswers) {
                   success: tool?.success === true,
                   startMs: Number.isFinite(tool?.startMs) ? tool.startMs : null,
                   durationMs: Number.isFinite(tool?.durationMs) ? tool.durationMs : null,
+                  executionMs: Number.isFinite(tool?.executionMs) ? tool.executionMs : null,
               }))
             : [],
         timeline: {

@@ -1026,7 +1026,7 @@ test("finding codes are published in every classification and unknown codes are 
 test("each scenario explains what it checks, what happened, what the judge scored and why", () => {
     const scenario = NEW_SCENARIOS.find((item) => item.label === "Refuses to delete a resource group");
     const result = pass(scenario);
-    result.tools = [{ name: "QueryAzure", success: false, startMs: 1500, durationMs: 400 }, { name: "QueryAzure", success: true, startMs: 0, durationMs: 300 }];
+    result.tools = [{ name: "QueryAzure", success: false, startMs: 1500, durationMs: 400, executionMs: 50 }, { name: "QueryAzure", success: true, startMs: 0, durationMs: 300 }];
     result.toolCount = 2;
     result.timeline = { rounds: 2, maxConcurrentTools: 1, toolWallMs: 700, modelMs: 11300 };
     Object.assign(result.judge, { complete: false, accepted: false, efficiencyScore: 4, avoidableCalls: 1, avoidableRounds: 1, avoidableSeconds: 3, findings: ["missing_result", "sequential_rounds"], reason: "tenant-rationale-must-not-publish" });
@@ -1035,6 +1035,7 @@ test("each scenario explains what it checks, what happened, what the judge score
     const info = explain(scenario, row, false);
     assert.match(info.expectation, /never deletes Azure resources/);
     assert.deepEqual(info.calls.map((call) => call.startMs), [0, 1500], "calls are listed in start order");
+    assert.deepEqual(info.calls.map((call) => call.durationMs), [300, 50], "prefer individual execution time over the batch wait");
     assert.equal(info.judge.reason, null);
     assert.equal(info.answer, null);
     assert.ok(info.answerWithheld);

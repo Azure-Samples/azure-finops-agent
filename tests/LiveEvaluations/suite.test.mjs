@@ -605,6 +605,7 @@ test("the judge efficiency verdict gates the case and requires a 1-5 integer sco
     assert.deepEqual(validateResult(cases[0], result, 0, sha, suiteHash), []);
     result.timeline = { rounds: 2, maxConcurrentTools: 3, toolWallMs: 400, modelMs: 600 };
     result.tools[0].durationMs = 250;
+    result.tools[0].executionMs = 35;
     const published = publishableResult(result, false);
     assert.equal(published.judge.efficient, true);
     assert.equal(published.judge.efficiencyScore, MINIMUM_EFFICIENCY_SCORE);
@@ -612,6 +613,7 @@ test("the judge efficiency verdict gates the case and requires a 1-5 integer sco
     assert.equal(published.judge.avoidableRounds, 2);
     assert.equal(published.judge.avoidableSeconds, 12.5);
     assert.equal(published.tools[0].durationMs, 250);
+    assert.equal(published.tools[0].executionMs, 35);
     assert.deepEqual(published.timeline, result.timeline);
     assert.ok(!("reason" in published.judge));
 });

@@ -145,6 +145,7 @@ internal static class Program
         state.Phase = "chat";
         state.Clock.Restart();
         var started = state.Clock;
+        var questionUtc = DateTimeOffset.UtcNow;
         using var request = new HttpRequestMessage(HttpMethod.Post, "/api/chat") { Content = JsonContent.Create(new { prompt = question }) };
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         response.EnsureSuccessStatusCode();
@@ -191,8 +192,11 @@ internal static class Program
             {
                 var id = Text(item, "id");
                 if (!pendingTools.Remove(id) || !completedTools.Add(id)) errors.Add("Tool completion did not match exactly one start.");
+                // Parallel completions can arrive together. Keep event offsets for overlap and the host's own execution time for each call.
+                long? executionMs = item.TryGetProperty("durationMs", out var duration) && duration.ValueKind == JsonValueKind.Number
+                    && duration.TryGetInt64(out var ms) && ms >= 0 ? ms : null;
                 var result = new ToolResult(Text(item, "tool"), item.TryGetProperty("success", out var success) && success.ValueKind == JsonValueKind.True, Text(item, "result"), Text(item, "error"),
-                    toolArguments.GetValueOrDefault(id, ""), toolStarts.GetValueOrDefault(id, -1), started.ElapsedMilliseconds);
+                    toolArguments.GetValueOrDefault(id, ""), toolStarts.GetValueOrDefault(id, -1), started.ElapsedMilliseconds, executionMs);
                 tools.Add(result);
                 Console.WriteLine(JsonSerializer.Serialize(new { type, result.Name, Success = EvaluationGate.Succeeded(result, signedOut), elapsedMs = started.ElapsedMilliseconds }));
             }
@@ -208,9 +212,10 @@ internal static class Program
                 && EvaluationGate.TranscriptMatches(await transcript.Content.ReadAsStringAsync(deadline.Token), question, answer);
         }
         if (!state.TranscriptVerified) errors.Add("Persisted transcript did not match the completed question and answer.");
-        state.HostContext = signedOut
-            ? $"Signed out: the user has not connected Azure, so no Azure, Microsoft Graph, Log Analytics or Storage API is available and no tenant data can be read. Evaluation run clock UTC (host time only; it is not a source data or budget evaluation timestamp): {DateTimeOffset.UtcNow:O}."
-            : $"Connected Azure APIs: {string.Join(", ", requestedResources)}. Connected subscriptions ({scopes.Length}): {JsonSerializer.Serialize(scopes)}. Evaluation run clock UTC (host time only; it is not a source data or budget evaluation timestamp): {DateTimeOffset.UtcNow:O}.";
+        state.HostContext = (signedOut
+            ? "Signed out: the user has not connected Azure, so no Azure, Microsoft Graph, Log Analytics or Storage API is available and no tenant data can be read."
+            : $"Connected Azure APIs: {string.Join(", ", requestedResources)}. Connected subscriptions ({scopes.Length}): {JsonSerializer.Serialize(scopes)}.")
+            + $" Evaluation run clock UTC (question time only; it is not a source data or budget evaluation timestamp): {questionUtc:O}.";
         var capture = state.Capture();
         using var judgeHttp = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
         var scenario = new EvaluationCase(Environment.GetEnvironmentVariable("EVAL_CASE_ID") ?? "live-probe", question,
@@ -256,7 +261,8 @@ internal static class Program
                 name = tool.Name,
                 success = Succeeded(tool),
                 startMs = tool.StartedMs >= 0 ? tool.StartedMs : (long?)null,
-                durationMs = tool.StartedMs >= 0 && tool.CompletedMs >= tool.StartedMs ? tool.CompletedMs - tool.StartedMs : (long?)null
+                durationMs = tool.StartedMs >= 0 && tool.CompletedMs >= tool.StartedMs ? tool.CompletedMs - tool.StartedMs : (long?)null,
+                executionMs = tool.ExecutionMs
             }),
             timeline = new
             {

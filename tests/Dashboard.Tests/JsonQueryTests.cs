@@ -263,6 +263,23 @@ public sealed class JsonQueryTests
         Assert.Null(JsonQuery.Metadata(JsonQuery.Parse("""{"value":[]}""")));
     }
 
+    [Theory]
+    [InlineData(2, "\"false\"", true)]
+    [InlineData(1, "\"true\"", true)]
+    [InlineData(1, "true", true)]
+    [InlineData(1, "\"false\"", false)]
+    public void ResourceGraphCoverageSurvivesComputingATotalInTheFirstCall(int total, string truncated, bool partial)
+    {
+        var response = "HTTP 200 OK\n" +
+            $$"""{"totalRecords":{{total}},"count":1,"resultTruncated":{{truncated}},"data":[{"tagged":3,"total":4}]}""";
+        var result = AzureQueryTools.Crop(response,
+            "100.0 * data.Sum(r => r.tagged ?? 0) / data.Sum(r => r.total ?? 0)", null, CancellationToken.None);
+
+        Assert.EndsWith("Query result:\n75", result);
+        Assert.Equal(partial, EvidenceInspector.Inspect(response).Partial);
+        Assert.Equal(partial, EvidenceInspector.Inspect(result).Partial);
+    }
+
     [Fact]
     public void SmallResponsesReturnWholeAndLargeOnesReturnTheirSchema()
     {

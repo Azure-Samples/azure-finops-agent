@@ -241,7 +241,7 @@ export function explain(scenario, row, publishAnswers = false) {
         throttleNotices: result?.throttle?.notices ?? 0,
         attempts: result?.attempts ?? 1,
         retriedAfter: result?.retriedAfter ?? null,
-        calls: ordered.map((tool) => ({ name: tool.name, ok: tool.success === true, startMs: tool.startMs ?? null, durationMs: tool.durationMs ?? null })),
+        calls: ordered.map((tool) => ({ name: tool.name, ok: tool.success === true, startMs: tool.startMs ?? null, durationMs: tool.executionMs ?? tool.durationMs ?? null })),
         judge: judge ? {
             accepted: judge.accepted, grounded: judge.grounded, complete: judge.complete,
             efficiencyScore: judge.efficiencyScore, efficient: judge.efficient,

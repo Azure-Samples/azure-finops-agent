@@ -125,6 +125,25 @@ public class QueryFanOutTests
     }
 
     [Fact]
+    public async Task ResourceGraphContinuationsRemainPartialInInlineCroppedAndCombinedResults()
+    {
+        var (send, _) = Create(url => "HTTP 200 OK\n" + (url == "/a"
+            ? """{"count":1,"totalRecords":1,"resultTruncated":"false","data":[{"n":1}]}"""
+            : """{"count":1,"totalRecords":2,"resultTruncated":"false","$skipToken":"next-page","data":[{"n":2}]}"""));
+
+        var inline = await FanOut("/a\n/b", send, "POST");
+        var cropped = await FanOut("/a\n/b", send, "POST", query: "data.Sum(r => r.n ?? 0)");
+        var combined = await FanOut("/a\n/b", send, "POST", combine: "responses.SelectMany(r => r.data).Sum(r => r.n ?? 0)");
+
+        Assert.EndsWith("Combined result:\n3", combined);
+        foreach (var result in new[] { inline, cropped, combined })
+        {
+            Assert.Contains("\"$skipToken\":\"next-page\"", result);
+            Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, result).State);
+        }
+    }
+
+    [Fact]
     public async Task QueryRunsOnEachResponseAndRepeatedSchemasAreSharedByReference()
     {
         var (send, _) = Create(url => $"HTTP 200 OK\n{{\"value\":[{{\"name\":\"{url.Trim('/')}\",\"limit\":{new string('9', 5)}}}],\"pad\":\"{new string('x', AzureQueryTools.InlineCharacters)}\"}}");
