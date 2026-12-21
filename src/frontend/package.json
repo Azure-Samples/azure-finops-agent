@@ -14,9 +14,9 @@
   },
   "devDependencies": {
     "@playwright/test": "1.66.0",
-    "@vitejs/plugin-vue": "^6.1.1",
-    "vite": "^8.4.2",
-    "vue": "^3.5.47"
+    "@vitejs/plugin-vue": "^6.1.2",
+    "vite": "^8.4.4",
+    "vue": "^3.5.48"
   },
   "dependencies": {
     "@microsoft/applicationinsights-web": "^3.4.7",
