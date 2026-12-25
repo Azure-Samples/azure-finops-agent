@@ -258,6 +258,18 @@ public sealed class SessionQualityGuidanceTests
     [InlineData("Microsoft.CognitiveServices/locations/{region}/models: each model version's lifecycleStatus")]
     // Flex rows ('Flex Gl', 'Fl Gl') cost half the Std Gl rate in a live Retail Prices read (12 November 2026).
     [InlineData("Flex Gl or Fl Gl (Flex processing, published for only some models at half the Std Gl rate, never quoted as the Global Standard price)")]
+    // Session evaluation of 143 conversations (December 2026). People who asked what licenses cost were told no price
+    // exists although microsoft.com publishes the list prices; assignment and waste answers still claim no money.
+    [InlineData("Claim no price, purchase or spend, except the public list price described under Licensing when the user asks what a license costs")]
+    [InlineData("quote it with its commitment and market as the list price, never as what this tenant pays")]
+    [InlineData("Questions about assignment, usage or waste alone get no list price")]
+    // Documentation answers named Learn pages without a link to open.
+    [InlineData("A documentation or web page used as a source is a link, [page title](url), to the URL read or returned this turn, never its name alone and never a page not read")]
+    // The agent inventory left out the Agent 365 license and terms acceptance (Learn, agent-365-integration, setup steps)
+    // and never merged the registry with the sources' own lists.
+    [InlineData("Its setup steps name a license and an administrator who accepts the terms: both belong in that row's needs")]
+    [InlineData("Give the merge a row of its own: one list with agent, platform, named owner and approval")]
+    [InlineData("Read those rows with keepAs and give the report rowsFrom, so the file holds every row without retyping any")]
     // Session evaluation of 100 conversations (16 November 2026, production on 1e609ed):
     // A CSP tenant billed in EUR asked to rank reservation savings by VM size; the agent priced in USD, then refused to
     // rank and doubted coverage although its cost query already kept only OnDemand rows.
@@ -274,6 +286,10 @@ public sealed class SessionQualityGuidanceTests
     // "Which users haven't used Copilot?" showed 6 of 56 users, and an assessment named 2 of 4 Advisor cost findings.
     [InlineData("A question that asks which items match (which users, resources, VMs or recommendations) asks for every one of them")]
     [InlineData("names every finding category its reads returned, each with its count or amount in its own row or line")]
+    // A commitment assessment opened with "The assessment is partial" although Advisor had returned large savings.
+    [InlineData("opens with the largest finding or saving those reads support, with its amount and period")]
+    [InlineData("never opens by calling the assessment partial, and never reports as unknown a figure a read returned")]
+    [InlineData("it never withholds the card for the rest")]
     // Two users asked for an Azure pricing calculator estimate or its exact Excel export, which no API creates.
     [InlineData("No API creates, saves or exports an Azure pricing calculator estimate")]
     [InlineData("a requested workbook is described as calculator-style, never as the calculator's own export")]

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using AzureFinOps.Dashboard.AI.Tools;
 using AzureFinOps.Dashboard.Endpoints;
@@ -58,6 +59,55 @@ public sealed class ArtifactTests
         var text = Assert.IsType<JsonElement>(result).GetString()!;
         Assert.StartsWith("Error: ", text);
         Assert.Contains(error, text);
+    }
+
+    // Users pasted back parser errors: a typographic apostrophe in French text ends a single-quoted PowerShell string.
+    [Theory]
+    [InlineData("Write-Host 'Pr\u00EAt'\nWrite-Host 'V\u00E9rifier l\u2019envoi'\n", "line 2: The string is missing the terminator: '.", "typographic quotes")]
+    [InlineData("if ($true) {\n  Write-Host 'open'\n", "line 1: Missing closing '}'", null)]
+    public async Task PowerShellScriptsThatDoNotParseAreReturnedForCorrection(string content, string error, string? hint)
+    {
+        var tool = new ScriptTools(101).Create().Single();
+        var result = await tool.InvokeAsync(new AIFunctionArguments { ["scriptContent"] = content, ["language"] = "powershell" });
+
+        var text = Assert.IsType<JsonElement>(result).GetString()!;
+        Assert.StartsWith("Error: The PowerShell script does not parse", text);
+        Assert.Contains(error, text);
+        if (hint is null) Assert.DoesNotContain("typographic", text);
+        else Assert.Contains(hint, text);
+    }
+
+    [Theory]
+    [InlineData("#Requires -Modules Az.Accounts\nusing namespace System.Net\nparam([string]$Folder = '.')\n$path = (Get-Item -LiteralPath $Folder).FullName\nGet-AzVM | ForEach-Object { Write-Host \"V\u00E9rifier l\u2019envoi de $($_.Name)\" }\n")]
+    [InlineData("class Finding : Synthetic.Module.Type { [string]$Name }\n")]
+    public void PowerShellScriptsThatParsePass(string content) => Assert.Null(PowerShellSyntax.Error(content));
+
+    // The parser itself opens a used module and loads DSC resources, and nested brackets make it slow, so such content is
+    // delivered unchecked: each case below is invalid and would otherwise be reported.
+    [Theory]
+    [InlineData("using module ./synthetic.psm1\nWrite-Host 'open\n")]
+    [InlineData("# note\n<# block #> using namespace System.Net\nUSING `\n assembly ./synthetic.dll\nWrite-Host 'open\n")]
+    [InlineData("Write-Host ok; configuration Synthetic { Import-DscResource -ModuleName ./synthetic }\nWrite-Host 'open\n")]
+    [InlineData(null)]
+    public void PowerShellContentThatLoadsOrStallsTheParserIsNotParsed(string? content) =>
+        Assert.Null(PowerShellSyntax.Error(content ?? string.Concat(Enumerable.Repeat("\"$(", 5_000))));
+
+    [Theory]
+    [InlineData("Write-Host \"Pr\u00EAt\"\n", true)]
+    [InlineData("Write-Host 'ready'\n", false)]
+    [InlineData("#!/usr/bin/env pwsh\nWrite-Host \"Pr\u00EAt\"\n", false)]
+    public async Task PowerShellFilesWithAccentsCarryAByteOrderMarkForWindowsPowerShell(string content, bool marked)
+    {
+        var tool = new ScriptTools(101).Create().Single();
+        var result = await tool.InvokeAsync(new AIFunctionArguments { ["scriptContent"] = content, ["language"] = "powershell" });
+        var identifier = Assert.IsType<JsonElement>(result).GetString()!.Split(':')[1];
+        try
+        {
+            var path = ArtifactStore.Default.Find(identifier, 101)!.Path;
+            Assert.Equal(marked, (await File.ReadAllBytesAsync(path)).AsSpan().StartsWith(Encoding.UTF8.Preamble));
+            Assert.Equal(content, await File.ReadAllTextAsync(path));
+        }
+        finally { ArtifactStore.Default.Remove(identifier, 101); }
     }
 
     [Fact]

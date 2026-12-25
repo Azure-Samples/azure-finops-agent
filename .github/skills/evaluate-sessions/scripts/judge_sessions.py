@@ -9,7 +9,11 @@ Responses API (store=false, so the service keeps no copy) and writes:
 * ratings-summary.json: the score distribution, classifications, problem categories by affected conversations, and
   the lowest-rated conversations.
 
-A rerun rates only conversations without a verdict. The records are already pseudonymised; this script prints counts only.
+A conversation longer than --max-chars is rated in parts split between turns, one verdict per part, and counts once in
+the summary with the turn-weighted mean of its parts. The summary also gives the mean without the conversations the
+export marked as likely probes.
+
+A rerun rates only what has no verdict. The records are already pseudonymised; this script prints counts only.
 
     python judge_sessions.py --export <export folder> [--workers 10] [--effort medium] [--model <deployment>]
 """
@@ -26,7 +30,10 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from export_sessions import Exporter, Http, Tokens, log, run  # noqa: E402
+from export_sessions import Exporter, Http, Tokens, bounded, log, run  # noqa: E402
+
+EARLIER_TURNS = 3
+EARLIER_CHARACTERS = 1_000
 
 CATEGORIES = [
     "wrong_or_unsupported_claim",    # a figure, price, saving, resource or conclusion the evidence does not support
@@ -48,7 +55,9 @@ RUBRIC = """You rate one conversation between a user and the Azure FinOps Agent,
 
 The record holds, per turn: question (the user's own words); hostContext (trusted context the host injected: sign-in state, connected APIs, subscriptions and their offers, uploaded files); toolCalls with arguments, success (false when the call threw or its result reported a failure such as Error: or HTTP 4xx/5xx; a 404 whose error code names the missing item, such as ResourceGroupNotFound, shows the item is absent, which is evidence, so it stays true), error and a result excerpt; answers (what the user read); visibleOutputs (charts, score cards, scripts, files, reports, approval prompts and consent buttons the user saw); errors; outcome (status "stopped" means the user pressed Stop); seconds (the turn's duration) and run (model rounds, model and tool seconds, tokens); browser (renderedLive: shown in the open conversation; switchedAway: the user was viewing another conversation when it finished, and it shows when they return; severed: the live stream broke and the app recovers the saved answer; null: no browser telemetry; attachments: how many files or images the user attached to that message); and userRating.
 
-For toolCalls, coverage.state distinguishes complete, recovered after retry and confirmed absent (success=true) from partial, cached, not_fresh, pending, access_required, throttled and failed. Partial results retain their covered rows, not the missing scopes. A cached or incomplete read, an access prompt and a pending action are not necessarily failures of the answer; check the claim and later evidence. browser.delivery can distinguish rendered, recovered, switched_away and unseen. Missing browser telemetry does not prove a lost answer.
+For toolCalls, coverage.state distinguishes complete, recovered after retry and confirmed absent (success=true) from partial, cached, not_fresh, pending, access_required, throttled and failed. Partial results retain their covered rows, not the missing scopes. A cached or incomplete read, an access prompt and a pending action are not necessarily failures of the answer; check the claim and later evidence. browser.delivery can distinguish rendered, recovered, switched_away and unseen. unseen means only that the browser tab was in the background when the complete answer finished: it was saved, is in the open conversation and shows when the user returns, so unseen (with renderedLive false) is a delivered answer, never a delivery failure, and costs no points. Missing browser telemetry does not prove a lost answer.
+
+A long conversation is rated in parts. When part is present, turns holds only turns part.firstTurn to part.lastTurn of a longer conversation (part number of of), and earlier repeats, as background, the sign-in context and the shortened questions and answers just before them. Rate only the turns in turns and keep their turn numbers. The agent saw the whole conversation: never treat what came before or after the part as missing, and never call a figure unsupported because it may come from an earlier turn you cannot see.
 
 Attached images are not in the record: the agent saw them. When browser.attachments is above 0 and the question's text is short or refers to something not in the record ("?", "this", "the table"), the agent was answering the attachment. Judge the answer as plausible grounding in it, never as invented, and say in the problem text that the image was not visible to you when you doubt a detail.
 
@@ -96,9 +105,82 @@ SCHEMA = {
 }
 
 
-def summarize(export: Path) -> dict:
+def split_record(record: dict, max_chars: int) -> tuple[list[dict], list[int]]:
+    """The record as parts of at most max_chars characters, split between turns, and the turns too large for any part.
+    A later part repeats what its turns build on: the last sign-in context and the previous questions and answers."""
+    size = lambda value: len(json.dumps(value, ensure_ascii=False))
+    if size(record) <= max_chars:
+        return [record], []
+    turns, parts, too_large = record["turns"], [], []
+
+    def open_part(index: int) -> dict:
+        part = {key: value for key, value in record.items() if key != "turns"}
+        part["part"] = {"number": len(parts) + 1, "of": len(turns), "firstTurn": turns[index]["turn"], "lastTurn": turns[-1]["turn"]}
+        if index:
+            part["earlier"] = {
+                "hostContext": next((t["hostContext"] for t in reversed(turns[:index]) if "[CONTEXT" in (t["hostContext"] or "")), None),
+                "turns": [{"turn": t["turn"], "question": bounded(t["question"], EARLIER_CHARACTERS),
+                           "answer": bounded("\n\n".join(a for a in t["answers"] if a), EARLIER_CHARACTERS)}
+                          for t in turns[max(0, index - EARLIER_TURNS):index]],
+            }
+        return part | {"turns": []}
+
+    part, used = None, 0
+    for index, turn in enumerate(turns):
+        needed = size(turn) + 2
+        if part and used + needed > max_chars:
+            parts.append(part)
+            part = None
+        if part is None:
+            part = open_part(index)
+            used = size(part)
+            if used + needed > max_chars:
+                too_large.append(turn["turn"])
+                part = None
+                continue
+        part["turns"].append(turn)
+        used += needed
+    if part:
+        parts.append(part)
+    for part in parts:
+        part["part"].update(of=len(parts), lastTurn=part["turns"][-1]["turn"])
+    return parts, too_large
+
+
+def part_key(row: dict) -> tuple:
+    """What one verdict covers: a whole conversation, or the turns of one part."""
+    part = row.get("part") or {}
+    return row["conversation"], part.get("firstTurn"), part.get("lastTurn")
+
+
+def combine_parts(rows: list[dict]) -> list[dict]:
+    """One row per conversation, so a long chat rated in several parts does not outweigh the others."""
+    grouped: dict[str, list] = {}
+    for row in rows:
+        grouped.setdefault(row["conversation"], []).append(row)
+    combined = []
+    for parts in grouped.values():
+        if len(parts) == 1:
+            combined.append(parts[0])
+            continue
+        parts.sort(key=lambda row: row["part"]["number"])
+        rated = [row for row in parts if row["classification"] != "not_evaluable"] or parts
+        classifications = {row["classification"] for row in rated}
+        lowest = min(rated, key=lambda row: row["score"])
+        combined.append({
+            "conversation": lowest["conversation"], "turns": sum(row["turns"] for row in parts), "parts": len(parts),
+            "score": round(sum(row["score"] * row["turns"] for row in rated) / sum(row["turns"] for row in rated), 1),
+            "classification": classifications.pop() if len(classifications) == 1 else "partial",
+            "userGoal": lowest["userGoal"], "summary": f"Lowest of {len(parts)} parts ({lowest['score']}): {lowest['summary']}",
+            "problems": [problem for row in parts for problem in row["problems"]],
+        })
+    return combined
+
+
+def summarize(export: Path, too_large: dict[str, list[int]] | None = None) -> dict:
     ratings_path = export / "ratings.jsonl"
     rows = [json.loads(line) for line in ratings_path.read_text(encoding="utf-8").splitlines() if line.strip()] if ratings_path.exists() else []
+    verdicts, rows = len(rows), combine_parts(rows)
     manifest = {}
     if (export / "manifest.jsonl").exists():
         for line in (export / "manifest.jsonl").read_text(encoding="utf-8").splitlines():
@@ -106,7 +188,9 @@ def summarize(export: Path) -> dict:
                 row = json.loads(line)
                 manifest[row["conversation"]] = row
     # A conversation the record cannot rate (every turn stopped by the user before an answer) has no score to average.
-    scores = [row["score"] for row in rows if row["classification"] != "not_evaluable"]
+    scored = [row for row in rows if row["classification"] != "not_evaluable"]
+    scores = [row["score"] for row in scored]
+    people = [row["score"] for row in scored if not (manifest.get(row["conversation"]) or {}).get("likelyProbe")]
     categories: dict[str, dict] = {}
     for row in rows:
         for category in {p["category"] for p in row["problems"]}:
@@ -122,15 +206,20 @@ def summarize(export: Path) -> dict:
     lowest = sorted(rows, key=lambda row: (row["score"], -row.get("turns", 0)))[:20]
     summary = {
         "rated": len(rows),
+        "verdicts": verdicts,
         "conversations": len(list((export / "conversations").glob("*.json"))),
         "meanScore": round(statistics.mean(scores), 2) if scores else None,
         "medianScore": statistics.median(scores) if scores else None,
-        "histogram": {str(score): scores.count(score) for score in range(11)},
+        "likelyProbes": len(scores) - len(people),
+        "meanScoreWithoutLikelyProbes": round(statistics.mean(people), 2) if people else None,
+        "turnsTooLargeToRate": sum(len(turns) for turns in (too_large or {}).values()),
+        "histogram": {str(score): sum(1 for value in scores if int(value + 0.5) == score) for score in range(11)},
         "byClassification": dict(Counter(row["classification"] for row in rows).most_common()),
         "problemCategories": dict(sorted(categories.items(), key=lambda item: (-item[1]["conversations"], -item[1]["high"]))),
         "lowest": [{
             "conversation": row["conversation"], "score": row["score"], "classification": row["classification"],
-            "turns": row.get("turns"), "clientCountries": (manifest.get(row["conversation"]) or {}).get("clientCountries"),
+            "turns": row.get("turns"), "parts": row.get("parts", 1),
+            "clientCountries": (manifest.get(row["conversation"]) or {}).get("clientCountries"),
             "userGoal": row["userGoal"], "summary": row["summary"], "problems": row["problems"],
         } for row in lowest],
     }
@@ -145,7 +234,9 @@ def main():
     parser.add_argument("--model", help="Judge deployment (default: the app's AZURE_OPENAI_DEPLOYMENT_NAME)")
     parser.add_argument("--effort", default="medium", help="Judge reasoning effort (default: medium)")
     parser.add_argument("--workers", type=int, default=10, help="Conversations judged at once (default 10; the app shares the deployment's quota)")
-    parser.add_argument("--limit", type=int, default=0, help="Judge at most N more conversations, for a trial")
+    parser.add_argument("--limit", type=int, default=0, help="Judge at most N more conversations or parts, for a trial")
+    parser.add_argument("--max-chars", type=int, default=300_000,
+                        help="Rate a longer conversation in parts of at most this many characters (default 300,000, about 75,000 tokens)")
     args = parser.parse_args()
 
     export = Path(args.export).resolve()
@@ -159,18 +250,32 @@ def main():
     http = Http(Tokens(env["AZURE_SUBSCRIPTION_ID"]), timeout=900)
 
     ratings_path = export / "ratings.jsonl"
-    done = set()
-    if ratings_path.exists():
-        done = {json.loads(line)["conversation"] for line in ratings_path.read_text(encoding="utf-8").splitlines() if line.strip()}
-    todo = [path for path in sorted((export / "conversations").glob("*.json")) if path.stem not in done]
-    if args.limit:
-        todo = todo[: args.limit]
-    log(f"judging {len(todo)} conversations ({len(done)} already rated) with {model} at {args.effort} effort, {args.workers} at once")
-    lock, failures, started = threading.Lock(), Counter(), time.time()
-
-    def judge(path: Path):
+    planned, too_large, exported = {}, {}, set()
+    for path in sorted((export / "conversations").glob("*.json")):
         record = json.loads(path.read_text(encoding="utf-8"))
         record.pop("diagnostics", None)
+        exported.add(record["conversation"])
+        parts, skipped = split_record(record, args.max_chars)
+        planned |= {part_key(part): part for part in parts}
+        if skipped:
+            too_large[record["conversation"]] = skipped
+    done = set()
+    if ratings_path.exists():
+        rows = [json.loads(line) for line in ratings_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        current = [row for row in rows if part_key(row) in planned or row["conversation"] not in exported]
+        if len(current) < len(rows):
+            log(f"{len(rows) - len(current)} earlier verdicts cover other parts than this run's (another --max-chars or export); rating those turns again")
+            ratings_path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in current), encoding="utf-8")
+        done = {part_key(row) for row in current}
+    todo = [part for key, part in planned.items() if key not in done]
+    if args.limit:
+        todo = todo[: args.limit]
+    log(f"judging {len(todo)} conversations or parts ({len(done)} already rated) with {model} at {args.effort} effort, {args.workers} at once")
+    if too_large:
+        log(f"{sum(map(len, too_large.values()))} turns in {len(too_large)} conversations are larger than --max-chars on their own and are not rated")
+    lock, failures, started = threading.Lock(), Counter(), time.time()
+
+    def judge(record: dict):
         body = {
             "model": model,
             "input": [
@@ -193,21 +298,22 @@ def main():
             return
         verdict["score"] = max(0, min(10, int(verdict["score"])))
         usage = response.get("usage") or {}
-        row = {"conversation": record["conversation"], "turns": record.get("turnCount")} | verdict | {
+        part = {"part": record["part"]} if "part" in record else {}
+        row = {"conversation": record["conversation"]} | part | {"turns": len(record["turns"])} | verdict | {
             "judge": {"model": response.get("model"), "effort": args.effort, "seconds": round(time.time() - begun, 1),
                       "inputTokens": usage.get("input_tokens"), "outputTokens": usage.get("output_tokens")}}
         with lock:
             with open(ratings_path, "a", encoding="utf-8") as handle:
                 handle.write(json.dumps(row, ensure_ascii=False) + "\n")
-            done.add(record["conversation"])
+            done.add(part_key(record))
             if len(done) % 10 == 0:
                 log(f"rated {len(done)}")
 
     with cf.ThreadPoolExecutor(args.workers) as pool:
         list(pool.map(judge, todo))
-    summary = summarize(export)
+    summary = summarize(export, too_large)
     log(f"done in {time.time() - started:.0f} s; failed verdicts: {dict(failures) or 0} (rerun to retry)")
-    log("mean {meanScore}, median {medianScore}, histogram {histogram}, classifications {byClassification}".format(**summary))
+    log("mean {meanScore} ({meanScoreWithoutLikelyProbes} without {likelyProbes} likely probes), median {medianScore}, histogram {histogram}, classifications {byClassification}".format(**summary))
     log("problem categories (conversations): " + ", ".join(f"{k} {v['conversations']}" for k, v in summary["problemCategories"].items()))
 
 

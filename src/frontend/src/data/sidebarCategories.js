@@ -79,16 +79,18 @@ const aiPricingPrompts = [
 // Infrastructure retail-pricing prompts — work without an Azure login. Pricing
 // the user's own configuration was the most common typed request in the
 // November 2026 audit (6 of 37 people over 14 days, often "like the pricing
-// calculator") and no card offered it, so it leads here: the card asks for
-// every input in one message and prices them all in the next reply. The next
-// three are curated live-evaluation cases identified by their text
-// (CURATED_CASE_IDS); "Which storage tier is cheapest?" left the page (one
-// click in that audit) and stays an evaluation-only case.
+// calculator") and no card offered it, so it leads here. The card used to ask
+// for every input before any price, and 10 of 13 such chats ended there
+// (December 2026 audit), so it now prices a small complete example first and
+// then asks for the user's own inputs in one message. The next three are
+// curated live-evaluation cases identified by their text (CURATED_CASE_IDS);
+// "Which storage tier is cheapest?" left the page (one click in the November
+// audit) and stays an evaluation-only case.
 const infrastructurePricingPrompts = [
   {
     label: "Price my own setup",
     prompt:
-      "Price my own Azure setup like the Azure pricing calculator. Before looking up any price, ask me in one short message for everything you need: each service with its size or tier and quantity, the region, the operating system or license, storage, the currency, and the pricing term (pay-as-you-go, a 1-year or 3-year reservation, or a savings plan), and say which default you will use for anything I leave out. Then price every line from the Azure Retail Prices API and show one table: service, configuration, monthly price.",
+      "Price my own Azure setup like the Azure pricing calculator. First show me a priced example I can change: 2 Linux D2s_v5 VMs in East US, each with a 128 GB Premium SSD disk, pay-as-you-go for 730 hours a month, in USD. Price every line from the Azure Retail Prices API in one table: service, configuration, monthly price. Then ask me in one short message for my own setup: each service with its size or tier and quantity, the region, the operating system or license, storage, the currency, and the pricing term (pay-as-you-go, a 1-year or 3-year reservation, or a savings plan), and say which default you will use for anything I leave out.",
   },
   {
     label: "What will my 3-tier app cost?",

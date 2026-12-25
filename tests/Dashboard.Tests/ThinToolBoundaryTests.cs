@@ -113,4 +113,18 @@ public sealed class ThinToolBoundaryTests
         Assert.Null(ScoreTools.NormalizeScores(item.Replace("observed", "unknown").Replace("complete", "partial")));
         Assert.NotNull(ScoreTools.NormalizeScores(item.Replace("observed", "unknown").Replace("complete", "none").Replace(":3", ":null"), ["tagging"]));
     }
+
+    // One unread dimension must not cost the user the scores of the others.
+    [Fact]
+    public void ALevelWithAnUncheckedDimensionIsStillScored()
+    {
+        const string scores = """
+            [{"id":"tagging","label":"Tagging","status":"observed","evidenceCoverage":"complete","score":3,"detail":"45% tagged"},
+             {"id":"budgets","label":"Budgets","status":"unknown","evidenceCoverage":"partial","score":null,"detail":"Resource-group budgets not checked"}]
+            """;
+        using var normalized = JsonDocument.Parse(ScoreTools.NormalizeScores(scores, ["budgets", "tagging"])!);
+        var budgets = normalized.RootElement.EnumerateArray().Single(item => item.GetProperty("id").GetString() == "budgets");
+        Assert.Equal(JsonValueKind.Null, budgets.GetProperty("score").ValueKind);
+        Assert.Equal(3, normalized.RootElement[0].GetProperty("score").GetInt32());
+    }
 }

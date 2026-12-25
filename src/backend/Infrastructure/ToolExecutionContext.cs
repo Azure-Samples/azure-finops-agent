@@ -44,6 +44,17 @@ internal sealed class ToolExecutionContext : IDisposable
         });
     }
 
+    // Query results a report of this turn takes its rows from; like the source reads above they end with the turn.
+    private const int KeptCharacterBudget = 4 * 1024 * 1024;
+    private int _keptCharacters;
+    internal ConcurrentDictionary<string, KeptRows> KeptRows { get; } = new(StringComparer.Ordinal);
+    internal bool ReserveKeptCharacters(int characters)
+    {
+        if (Interlocked.Add(ref _keptCharacters, characters) <= KeptCharacterBudget) return true;
+        Interlocked.Add(ref _keptCharacters, -characters);
+        return false;
+    }
+
     internal static void MarkRetry()
     {
         if (Microsoft.Extensions.AI.FunctionInvokingChatClient.CurrentContext?.CallContent.CallId is { } id)
