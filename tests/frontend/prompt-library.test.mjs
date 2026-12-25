@@ -50,12 +50,15 @@ test('the best-value card asks for the measure its pick is ranked by', () => {
   assert.match(card.prompt, /name the best-value pick and the measure it is ranked by\.$/);
 });
 
-// Pricing the user's own configuration was the most common typed request in the November 2026 audit and no card offered
-// it; the card gathers every input in one message so the next reply is the priced table.
-test('the own-setup card asks for every input in one message before it looks up any price', () => {
+// Pricing the user's own configuration was the most common typed request in the November 2026 audit. The card asked for
+// every input before any price, and 10 of 13 chats it began ended there (December 2026). The example names everything
+// its price depends on, so the first reply is a priced table, and the user's own inputs still arrive in one message.
+test('the own-setup card prices a complete example before it asks for the user\'s inputs', () => {
   const card = pricingSections.flatMap((section) => section.prompts)
     .find(({ label }) => label === 'Price my own setup');
-  assert.match(card.prompt, /^Price my own Azure setup like the Azure pricing calculator\. Before looking up any price, ask me in one short message for everything you need/);
+  assert.match(card.prompt, /^Price my own Azure setup like the Azure pricing calculator\. First show me a priced example I can change: /);
+  for (const stated of ['2 Linux D2s_v5 VMs in East US', '128 GB Premium SSD', 'pay-as-you-go for 730 hours a month', 'in USD']) assert.ok(card.prompt.includes(stated), stated);
+  assert.ok(card.prompt.indexOf('one table') < card.prompt.indexOf('ask me in one short message for my own setup'));
   assert.match(card.prompt, /say which default you will use for anything I leave out/);
 });
 

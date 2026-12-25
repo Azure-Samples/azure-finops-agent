@@ -54,6 +54,7 @@ public sealed class ToolGuidanceTests
     [InlineData("QueryAzure", null, "connectivityCheck from an existing VM")]
     [InlineData("QueryAzure", null, "OData")]
     [InlineData("QueryAzure", null, "pricesheet download")]
+    [InlineData("QueryAzure", null, "read properties.nextLink before saying a meter has no negotiated rate")]
     [InlineData("QueryAzure", null, "not tenant-specific")]
     [InlineData("QueryAzure", null, "license-included pricing adds the tier's '- SQL License' product")]
     // The host now waits out a throttled cost query's cooldowns for up to five minutes instead of one retry.
@@ -94,8 +95,12 @@ public sealed class ToolGuidanceTests
     [InlineData("ReportMaturityScore", null, "never unknown because more could have been read")]
     [InlineData("ReportMaturityScore", null, "evidenceCoverage=complete|partial|none")]
     [InlineData("ReportMaturityScore", null, "Only evidenceCoverage=complete may have status=observed")]
-    [InlineData("ReportMaturityScore", null, "Do not call this tool while a required read remains unattempted")]
-    [InlineData("ReportMaturityScore", null, "an omitted or unresolved readable step is an unfinished assessment, not partial evidence")]
+    // Users with hundreds of resource groups got no Crawl card at all: the tool forbade submitting while any resource
+    // group's budgets were unread, and one QueryAzure call takes 50 url lines (session evaluation, December 2026).
+    [InlineData("ReportMaturityScore", null, "one dimension left open never withholds the card for the rest")]
+    [InlineData("ReportMaturityScore", null, "never a shortcut past a read you can still make, such as a custom policy set's members")]
+    [InlineData("ReportMaturityScore", null, "when they all fit one call of 50 url lines, each resource group")]
+    [InlineData("ReportMaturityScore", null, "when no subscription has a budget the dimension is unknown (partial), not 0")]
     [InlineData("ReportMaturityScore", null, "A built-in initiative (policy set) is classified by its own displayName")]
     [InlineData("ReportMaturityScore", null, "A custom initiative cannot be classified by a generic set name")]
     [InlineData("ReportMaturityScore", null, "read that assigned set definition's properties.policyDefinitions member policyDefinitionIds")]

@@ -58,7 +58,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         - Cost Management query POST: aggregation {"totalCost":{"name":"PreTaxCost","function":"Sum"}} returns PreTaxCost, not totalCost. For already grouped totals, query properties.rows to retain every grouping, amount and Currency without guessing column names. If only the projection failed, keep the URL and body and correct only query or combine against the returned columns. A cached correction retains its original retrieval time; label it cached. A nonempty properties.nextLink means partial: continue the same scoped query and body at the returned ARM link or narrow the request before reporting totals.
         - For standard VM reservation comparisons, filter by serviceName, armSkuName and armRegionName together without limiting priceType. For type Reservation, retailPrice covers the full reservationTerm ("1 Year" or "3 Years") even when unitOfMeasure says "1 Hour". Compare with the matching hourly Consumption compute rate, excluding Spot, Low Priority and DevTestConsumption.
         - Send requests of the same kind (one per region, subscription or scope) as several url lines in one call: GETs, or POSTs sharing one body; the host applies the same query to each, or combine once to all of them, runs at most 4 at a time and shows a schema shared by several large responses once. Make other independent calls in parallel in one response instead of one after another. Cost Management /query and /forecast are tenant-throttled: the host runs them one at a time, and when the service throttles one it waits out each cooldown the service names and retries, for up to five minutes, while the user sees the countdown. After a returned 429, make no further Cost Management calls this turn and report the retry deadline.
-        - Paginated GET results (nextLink, @odata.nextLink, NextPageLink, including sessions@odata.nextLink on Copilot user usage detail) are followed on the same host for up to 10 pages; complete=false means more pages remained, and a response with no pagesRead or complete had no next page, so its list is complete (say so, never "pagination not reported"). Page coverage is not source freshness. Use the dedicated /sessions collection with $top=100 and id included for full session lists. A session without an identifier may be missing even on a complete read.
+        - Paginated GET results (nextLink, @odata.nextLink, NextPageLink, including sessions@odata.nextLink on Copilot user usage detail) are followed on the same host for up to 10 pages; complete=false means more pages remained, and a response with no pagesRead or complete had no next page, so its list is complete (say so, never "pagination not reported"). The negotiated price sheet (GET /subscriptions/{id}/providers/Microsoft.Consumption/pricesheets/default) is paged the same way under properties: rows in properties.pricesheets, the rest in properties.nextLink. Leave out $top (its maximum is 1000; pages are larger without it) and $filter (not supported), add $expand=properties/meterDetails to select rows by meter name in query, and when complete=false read properties.nextLink before saying a meter has no negotiated rate. Page coverage is not source freshness. Use the dedicated /sessions collection with $top=100 and id included for full session lists. A session without an identifier may be missing even on a complete read.
         Filter, aggregate and limit at the source ($filter/$top where supported, KQL summarize/project, Cost Management grouping), aggregating before limiting. Preserve scope, dates, currency, cost type, pagination and partial coverage in the answer.
         """;
 
@@ -88,11 +88,12 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         [Description("Request body for POST as a native JSON object, not an escaped string; with several url lines it is sent to each. Omit for GET.")] JsonElement? body = null,
         [Description("Optional C# LINQ expression over the response root it that returns only what you need, for example value.Where(x => x.location == \"eastus\").Select(x => new { x.name, x.id }); with several url lines it runs on each response. Omit to receive a small response whole or a large one's schema.")] string query = "",
         [Description("Instead of query: a C# LINQ expression run once over all responses of the url lines together, where responses is the list of their response roots in url order (null for a failed request). Use it to total, merge or compare the responses in this call instead of a later calculation, for example responses.SelectMany(r => r.properties.rows).GroupBy(x => x.ServiceName).Select(g => new { service = g.Key, cost = Math.Round(g.Sum(x => x.PreTaxCost ?? 0), 2) }).OrderByDescending(x => x.cost).Take(10).")] string combine = "",
+        [Description("Only for a file: a short name (letters, digits, - or _) under which the host keeps the complete rows query or combine returns, up to 5,000, for GenerateDataReport later in this turn, so you never write them out. Select the file's columns in the query. With several url lines and query the rows are joined in url order; a result object of several lists is kept as name.list.")] string keepAs = "",
         CancellationToken cancellationToken = default)
     {
         var urls = Urls(url);
         if (urls.Length == 0 && !string.IsNullOrWhiteSpace(combine)) return "HTTP 400 BadRequest\ncombine runs over the responses of the url lines; give url, or use query alone for a calculation. No request was sent.";
-        if (urls.Length == 0 && !string.IsNullOrWhiteSpace(query)) return Calculate(query, cancellationToken);
+        if (urls.Length == 0 && !string.IsNullOrWhiteSpace(query)) return Calculate(query, cancellationToken) + (string.IsNullOrWhiteSpace(keepAs) ? "" : "\nRows not kept for a report: a calculation reads no source.");
         if (urls.Length == 0) return "HTTP 400 BadRequest\nProvide url, or query alone for a calculation. No request was sent.";
         if (IsWrite(method))
             return "HTTP 405 MethodNotAllowed\nQueryAzure does not send PUT or PATCH. Propose the change with ApplyAzureChange so the user can approve it. No request was sent.";
@@ -110,14 +111,18 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
                 missing?.SetTag("query.service", "copilotcost");
                 return HttpHelper.TokenMissing("CopilotCostToken", missing, "graph");
             }
-            return await FanOutAsync(urls, method, body, query, async (target, token) =>
+            var rows = RowKeeper.For(keepAs, string.IsNullOrWhiteSpace(combine) ? urls.Length : 1);
+            var results = await FanOutAsync(urls, method, body, query, async (target, token) =>
             {
                 using var activity = HttpHelper.Telemetry.StartActivity("QueryAzure");
                 return await SendAsync(target, verb, text, activity, token);
-            }, cancellationToken, combine);
+            }, cancellationToken, combine, rows);
+            return rows?.Store(results) ?? results;
         }
         using var activity = HttpHelper.Telemetry.StartActivity("QueryAzure");
-        return Crop(await SendAsync(urls[0], method, ModelJson.Text(body), activity, cancellationToken), query, null, cancellationToken);
+        var keeper = RowKeeper.For(keepAs, 1);
+        var result = Crop(await SendAsync(urls[0], method, ModelJson.Text(body), activity, cancellationToken), query, null, cancellationToken, keeper);
+        return keeper?.Store(result) ?? result;
     }
 
     private async Task<string> ApplyAzureChange(
@@ -246,7 +251,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     }
 
     internal static async Task<string> FanOutAsync(string[] urls, string? method, JsonElement? body, string? query,
-        Func<string, CancellationToken, Task<string>> send, CancellationToken cancellationToken, string? combine = null)
+        Func<string, CancellationToken, Task<string>> send, CancellationToken cancellationToken, string? combine = null, RowKeeper? rows = null)
     {
         var verb = string.IsNullOrWhiteSpace(method) ? "GET" : method.Trim().ToUpperInvariant();
         if (urls.Length > MaxUrls || verb is not ("GET" or "POST") || verb == "GET" && ModelJson.Text(body) is { Length: > 0 })
@@ -260,7 +265,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             var (canonical, _) = WithoutCurrencyGrouping(cost.AbsolutePath, CanonicalJsonBody(ModelJson.Text(body)));
             if (ValidateCostQueryBody(cost.AbsolutePath, canonical) is { } error) return error;
         }
-        if (!string.IsNullOrWhiteSpace(combine)) return await CombineAsync(urls, combine.Trim(), send, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(combine)) return await CombineAsync(urls, combine.Trim(), send, cancellationToken, rows);
         var schemas = new ConcurrentDictionary<Type, int>();
         using var gate = new SemaphoreSlim(UrlConcurrency);
         var outputs = await Task.WhenAll(urls.Select(async (url, index) =>
@@ -268,7 +273,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             await gate.WaitAsync(cancellationToken);
             try
             {
-                var text = Crop(await send(url, cancellationToken), query, (schemas, index + 1), cancellationToken);
+                var text = Crop(await send(url, cancellationToken), query, (schemas, index + 1), cancellationToken, rows, index);
                 var evidence = EvidenceInspector.Inspect(text);
                 return (Text: text, evidence.Success, evidence.Partial, evidence.Fresh);
             }
@@ -305,7 +310,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     /// round in which the model retypes their figures. Each url's status and coverage stay visible, a failed request is
     /// shown verbatim and reported as unknown, and a combine over only part of the responses is reported as partial.
     /// </summary>
-    private static async Task<string> CombineAsync(string[] urls, string combine, Func<string, CancellationToken, Task<string>> send, CancellationToken cancellationToken)
+    private static async Task<string> CombineAsync(string[] urls, string combine, Func<string, CancellationToken, Task<string>> send, CancellationToken cancellationToken, RowKeeper? rows)
     {
         using var gate = new SemaphoreSlim(UrlConcurrency);
         var raws = await Task.WhenAll(urls.Select(async url =>
@@ -319,12 +324,15 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         var lines = new StringBuilder();
         var failed = 0;
         var absent = 0;
+        var partial = false;
         for (var index = 0; index < urls.Length; index++)
         {
             var raw = raws[index];
             var (head, text) = ResponseShaper.SplitPreamble(raw);
+            var evidence = EvidenceInspector.Inspect(raw);
+            partial |= evidence.Partial;
             lines.Append('[').Append(index + 1).Append("] ").Append(urls[index]).Append('\n');
-            if (!EvidenceInspector.Inspect(raw).Success || head.StartsWith("HTTP 3", StringComparison.Ordinal))
+            if (!evidence.Success || head.StartsWith("HTTP 3", StringComparison.Ordinal))
             {
                 failed++;
                 if (IsAbsent(raw)) absent++;
@@ -348,7 +356,8 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         var all = new JsonObject { ["responses"] = responses };
         try
         {
-            var (json, note) = JsonQuery.Evaluate(all, combine, QueryCharacters, cancellationToken);
+            var (json, note) = JsonQuery.Evaluate(all, combine, QueryCharacters, cancellationToken,
+                rows is null ? null : whole => rows.Add(0, whole, partial || failed > 0));
             return $"{banner}{lines}Combined result:\n{json}{(note is null ? "" : "\n" + note)}";
         }
         catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -362,10 +371,12 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
     /// What the model receives from one response: failures verbatim; with query, only the query's result beside the
     /// response's coverage fields; without it, a small response whole or a large one's schema. No projection is retained.
     /// </summary>
-    internal static string Crop(string response, string? query, (ConcurrentDictionary<Type, int> Seen, int Index)? schemas, CancellationToken cancellationToken)
+    internal static string Crop(string response, string? query, (ConcurrentDictionary<Type, int> Seen, int Index)? schemas, CancellationToken cancellationToken,
+        RowKeeper? rows = null, int index = 0)
     {
         var (head, body) = ResponseShaper.SplitPreamble(response);
-        var success = EvidenceInspector.Inspect(response).Success && !head.StartsWith("HTTP 3", StringComparison.Ordinal);
+        var evidence = EvidenceInspector.Inspect(response);
+        var success = evidence.Success && !head.StartsWith("HTTP 3", StringComparison.Ordinal);
         if (!success || string.IsNullOrWhiteSpace(query) && response.Length <= InlineCharacters) return response;
         var root = JsonQuery.Parse(body);
         var metadata = JsonQuery.Metadata(root);
@@ -375,7 +386,8 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         try
         {
             // The result is the model's own projection, so provenance travels on the Coverage line rather than inside it.
-            var (json, note) = JsonQuery.Evaluate(root, query.Trim(), QueryCharacters, cancellationToken);
+            var (json, note) = JsonQuery.Evaluate(root, query.Trim(), QueryCharacters, cancellationToken,
+                rows is null ? null : whole => rows.Add(index, whole, evidence.Partial));
             return $"{head}{coverage}Query result:\n{json}{(note is null ? "" : "\n" + note)}";
         }
         catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -944,7 +956,8 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
 
     /// <summary>
     /// Follows same-origin nextLink/@odata.nextLink pages. An expanded session list starts in the detail object;
-    /// its continuation is the ordinary child collection, with value and @odata.nextLink.
+    /// its continuation is the ordinary child collection, with value and @odata.nextLink. A Consumption price sheet
+    /// keeps both its rows and its continuation under properties (pricesheets and nextLink) on every page.
     /// A failed later page keeps earlier rows and reports partial coverage instead of failing the call.
     /// </summary>
     internal static async Task<string> PaginateAsync(string response, Uri origin, int maxPages, Func<Uri, Task<string>> fetch)
@@ -959,10 +972,14 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         var detail = copilot && origin.AbsolutePath.Contains("/usageReports/userUsageDetails/", StringComparison.OrdinalIgnoreCase);
         var expanded = detail && (root["sessions"] is JsonArray || root["sessions@odata.nextLink"] is not null);
         var sessions = expanded || (detail && origin.AbsolutePath.TrimEnd('/').EndsWith("/sessions", StringComparison.OrdinalIgnoreCase));
-        var linkName = expanded ? "sessions@odata.nextLink" : new[] { "nextLink", "@odata.nextLink" }
-            .FirstOrDefault(name => copilot ? root[name] is not null : NextLink(root, name, origin) is not null);
+        var priceSheet = !copilot && root["properties"] is JsonObject sheet && sheet["pricesheets"] is JsonArray;
+        var holder = Holder(root)!;
+        var linkName = expanded ? "sessions@odata.nextLink"
+            : priceSheet ? (HasNext(holder, "nextLink") ? "nextLink" : null)
+            : new[] { "nextLink", "@odata.nextLink" }.FirstOrDefault(name => copilot ? root[name] is not null : NextLink(root, name, origin) is not null);
         if (linkName is null) return response;
-        if (root[expanded ? "sessions" : "value"] is not JsonArray items)
+        var rowsName = priceSheet ? "pricesheets" : "value";
+        if (holder[expanded ? "sessions" : rowsName] is not JsonArray items)
         {
             if (!copilot) return response;
             root["complete"] = false;
@@ -971,7 +988,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         }
         var expectedPath = origin.AbsolutePath.TrimEnd('/') + (expanded ? "/sessions" : "");
         var pageLink = expanded ? "@odata.nextLink" : linkName;
-        var current = root;
+        var current = holder;
         var currentLink = linkName;
         var visited = new HashSet<string>(StringComparer.Ordinal) { origin.AbsoluteUri };
         var ids = sessions ? new HashSet<string>(StringComparer.Ordinal) : null;
@@ -983,7 +1000,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
                 if (RepeatedSession(item)) items.Remove(item);
         }
         Uri? next = null;
-        while (current[currentLink] is not null)
+        while (HasNext(current, currentLink))
         {
             next = NextLink(current, currentLink, origin);
             if (next is null || !visited.Add(next.AbsoluteUri)
@@ -1007,7 +1024,8 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             if (pagePreamble.StartsWith("HTTP 2", StringComparison.Ordinal))
                 try { pageRoot = JsonNode.Parse(pageBody) as JsonObject; }
                 catch (JsonException) { }
-            if (pageRoot?["value"] is not JsonArray pageItems)
+            var pageHolder = Holder(pageRoot);
+            if (pageHolder?[rowsName] is not JsonArray pageItems)
             {
                 failure = (pagePreamble.StartsWith("HTTP ", StringComparison.Ordinal) ? pagePreamble.Split('\n')[0] : "Invalid response")
                     + " on a later page; earlier pages are included and coverage is partial.";
@@ -1020,18 +1038,23 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
                 items.Add(item);
             }
             pages++;
-            current = pageRoot;
+            current = pageHolder;
             currentLink = pageLink;
             next = null;
         }
         if (expanded && root["sessionCount"] is JsonValue count && count.TryGetValue<int>(out var expected) && expected != items.Count)
             failure ??= "The returned session count differs from the list. Coverage is partial.";
         if (pages == 1 && next is null && failure is null) return response;
-        root[linkName] = next?.AbsoluteUri;
+        holder[linkName] = next?.AbsoluteUri;
         root["pagesRead"] = pages;
         root["complete"] = next is null && failure is null;
         if (failure is not null) root["pageFailure"] = failure;
         return preamble + root.ToJsonString();
+
+        JsonObject? Holder(JsonObject? page) => priceSheet ? page?["properties"] as JsonObject : page;
+
+        bool HasNext(JsonObject page, string name) => page[name] is { } link
+            && !(priceSheet && link is JsonValue text && text.TryGetValue<string>(out var url) && string.IsNullOrWhiteSpace(url));
 
         bool RepeatedSession(JsonObject row)
         {

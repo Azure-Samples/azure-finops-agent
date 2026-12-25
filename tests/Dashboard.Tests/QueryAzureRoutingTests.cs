@@ -309,6 +309,63 @@ public sealed class QueryAzureRoutingTests
         Assert.Equal(response, result);
     }
 
+    private const string PriceSheet =
+        "https://management.azure.com/subscriptions/s/providers/Microsoft.Consumption/pricesheets/default";
+
+    private static string PriceSheetPage(string? next, params string[] meters) => "HTTP 200 OK\n" + JsonSerializer.Serialize(new
+    {
+        name = "default",
+        properties = new { pricesheets = meters.Select(meter => new { meterId = meter, unitPrice = 2 }), nextLink = next },
+    });
+
+    // The price sheet keeps its rows and next page under properties, so only its first page was read and a rate on a
+    // later page was reported as not negotiated (session evaluation, December 2026).
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task PriceSheetPagesAreMergedUnderProperties(string? end)
+    {
+        var fetched = new List<string>();
+        var result = await PaginateAsync(PriceSheetPage(PriceSheet + "?$skiptoken=A%3D%3D&skippage=1", "m1"), new Uri(PriceSheet), 10, next =>
+        {
+            fetched.Add(next.AbsoluteUri);
+            return Task.FromResult(fetched.Count == 1 ? PriceSheetPage(PriceSheet + "?$skiptoken=B&skippage=2", "m2") : PriceSheetPage(end, "m3"));
+        });
+
+        Assert.Equal([PriceSheet + "?$skiptoken=A%3D%3D&skippage=1", PriceSheet + "?$skiptoken=B&skippage=2"], fetched);
+        using var json = JsonDocument.Parse(ResponseShaper.SplitPreamble(result).Body);
+        Assert.Equal(3, json.RootElement.GetProperty("pagesRead").GetInt32());
+        Assert.True(json.RootElement.GetProperty("complete").GetBoolean());
+        var cropped = Crop(result, "properties.pricesheets.Where(p => p.meterId == \"m3\").Select(p => p.unitPrice)", null, CancellationToken.None);
+        Assert.Contains("Query result:\n[2]", cropped);
+        Assert.Equal((true, true, false), EvidenceInspector.Inspect(cropped));
+    }
+
+    [Fact]
+    public async Task AnUnfinishedPriceSheetStaysPartialAfterCropping()
+    {
+        var origin = new Uri(PriceSheet);
+        var link = PriceSheet + "?$skiptoken=A&skippage=1";
+        var first = PriceSheetPage(link, "m1");
+        var capped = await PaginateAsync(first, origin, 1, _ => throw new InvalidOperationException("must not fetch"));
+        var failed = await PaginateAsync(first, origin, 10, _ => Task.FromResult("HTTP 502 BadGateway\n{}"));
+        var wrongShape = await PaginateAsync(first, origin, 10, _ => Task.FromResult("HTTP 200 OK\n{\"properties\":\"none\"}"));
+        var repeated = await PaginateAsync(first, origin, 10, _ => Task.FromResult(PriceSheetPage(link, "m2")));
+        var foreign = await PaginateAsync(PriceSheetPage("https://example.com/steal", "m1"), origin, 10, _ => throw new InvalidOperationException("must not fetch"));
+        foreach (var result in new[] { first, capped, failed, wrongShape, repeated, foreign })
+        {
+            var cropped = Crop(result, "properties.pricesheets.Count()", null, CancellationToken.None);
+            Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, result).State);
+            Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, cropped).State);
+        }
+        using var json = JsonDocument.Parse(ResponseShaper.SplitPreamble(capped).Body);
+        Assert.Equal(link, json.RootElement.GetProperty("properties").GetProperty("nextLink").GetString());
+
+        var single = PriceSheetPage(null, "m1");
+        Assert.Equal(single, await PaginateAsync(single, origin, 10, _ => throw new InvalidOperationException("must not fetch")));
+        Assert.False(EvidenceInspector.Inspect(single).Partial);
+    }
+
     [Fact]
     public void CsvBecomesATypedColumnarTable()
     {

@@ -76,8 +76,10 @@ internal static partial class JsonQuery
     /// <summary>The CLR type inferred for a response; responses of the same shape share one type.</summary>
     internal static Type Shape(JsonNode root) => Infer(root).Clr!;
 
-    /// <summary>Evaluates the model's expression over the response root <c>it</c> and returns the result as JSON.</summary>
-    internal static (string Json, string? Note) Evaluate(JsonNode root, string expression, int maxCharacters, CancellationToken cancellationToken)
+    /// <summary>Evaluates the model's expression over the response root <c>it</c> and returns the result as JSON.
+    /// <paramref name="whole"/> also receives the result before it is cropped to <paramref name="maxCharacters"/>, or null
+    /// when it is over <see cref="RowKeeper.MaxCharacters"/>.</summary>
+    internal static (string Json, string? Note) Evaluate(JsonNode root, string expression, int maxCharacters, CancellationToken cancellationToken, Action<string?>? whole = null)
     {
         if (expression.Length > MaxExpressionLength) throw new ArgumentException($"query is longer than {MaxExpressionLength} characters.");
         if (CancelledNegation(expression) is { } cancelled) throw new ArgumentException(cancelled);
@@ -94,7 +96,7 @@ internal static partial class JsonQuery
             var budget = new Budget(cancellationToken);
             var body = new Hoist(parameter).Visit(new NullSafe().Visit(new Guard(budget).Visit(lambda.Body)))!;
             var compiled = Expression.Lambda(Expression.Convert(body, typeof(object)), parameter).Compile();
-            var (json, note) = Serialize(compiled.DynamicInvoke(instance), maxCharacters, budget);
+            var (json, note) = Serialize(compiled.DynamicInvoke(instance), maxCharacters, budget, whole);
             return absent.Count == 0 ? (json, note) : (json, (note is null ? "" : note + "\n") + Absent(absent));
         }
         catch (TargetInvocationException error) when (error.InnerException is not null)
@@ -811,10 +813,18 @@ internal static partial class JsonQuery
 
     // ---- evaluation -----------------------------------------------------------------------------------------------
 
-    private static (string Json, string? Note) Serialize(object? result, int maxCharacters, Budget budget)
+    private static (string Json, string? Note) Serialize(object? result, int maxCharacters, Budget budget, Action<string?>? whole)
     {
         _notNumbers = false;
+        string? complete = null;
+        if (whole is not null)
+        {
+            var (all, cut) = Write(result, RowKeeper.MaxCharacters, budget);
+            // The result can be a lazy query, so the cropped view is taken from the rows already computed.
+            if (cut is null) (complete, result) = (all, JsonNode.Parse(all));
+        }
         var (json, note) = Write(result, maxCharacters, budget);
+        whole?.Invoke(complete);
         return _notNumbers ? (json, note is null ? NotNumbers : note + "\n" + NotNumbers) : (json, note);
     }
 
@@ -858,7 +868,7 @@ internal static partial class JsonQuery
 
     private static (string Json, string? Note) Write(object? result, int maxCharacters, Budget budget)
     {
-        if (result is null or string || result is not IEnumerable sequence)
+        if (result is null or string or JsonObject || result is not IEnumerable sequence)
         {
             var value = Plain(result);
             var node = JsonSerializer.SerializeToNode(value, value?.GetType() ?? typeof(object), ResultJson);
@@ -936,8 +946,8 @@ internal static partial class JsonQuery
         if (item["$skipToken"] is JsonValue token && !metadata.ContainsKey("$skipToken")
             && token.TryGetValue<string>(out var continuation) && !string.IsNullOrWhiteSpace(continuation))
             metadata["partial"] = true;
-        // The Cost Management query POST puts its continuation beside the rows, not at the root.
-        if (item["properties"] is JsonObject table && table["rows"] is JsonArray
+        // The Cost Management query POST and the price sheet put their continuation beside the rows, not at the root.
+        if (item["properties"] is JsonObject table && (table["rows"] ?? table["pricesheets"]) is JsonArray
             && table["nextLink"] is JsonValue next && next.TryGetValue<string>(out var link) && !string.IsNullOrWhiteSpace(link))
         {
             metadata["partial"] = true;

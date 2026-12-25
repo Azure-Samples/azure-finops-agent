@@ -17,11 +17,12 @@ analysis does: the stored model context from the Foundry Responses API (system p
 every model input item), each model call and tool span, server warnings and exceptions, and every browser event.
 
 Left out by default: the maintainer's own use (browser telemetry from Denmark, plus that browser's and that owner's
-other conversations), the post-deployment smoke check, conversations their users deleted, and records larger than
---max-chars (very long chats that no longer fit one judge call). Conversations of the retired Copilot SDK runtime
-(before 29 September 2026) are not exported. Private reasoning is never exported, credentials are redacted, and
-owners, sessions, GUIDs, e-mail addresses and response IDs are pseudonymised. Tenant resource names remain, so the
-output is customer data: keep it outside the repository.
+other conversations), the post-deployment smoke check and conversations their users deleted. Long conversations are
+exported whole (judge_sessions.py rates them in parts), and conversations that look like automated probes are kept
+and marked likelyProbe in manifest.jsonl. Conversations of the retired Copilot SDK runtime (before 29 September 2026)
+are not exported. Private reasoning is never exported, credentials are redacted, and owners, sessions, GUIDs, e-mail
+addresses and response IDs are pseudonymised. Tenant resource names remain, so the output is customer data: keep it
+outside the repository.
 
     python export_sessions.py --out <folder outside the repo> [--days 30] [--latest N] [--diagnostics]
 """
@@ -66,6 +67,7 @@ PRIVATE_FIELDS = {"reasoningOpaque", "encryptedContent", "reasoningText", "encry
 CITATION = re.compile(r"[ \t]*\ue200[^\ue200\ue201]{0,500}\ue201")
 # infra/scripts/deployment-smoke.mjs asks this after every deployment; it is a probe, not a user.
 SMOKE_PROMPT = "Deployment health check. Do not call any tools."
+PROBE_WINDOW = timedelta(hours=1)
 # Tools whose result the user sees as a chart, score card, file, script, deck, report, approval prompt or follow-up button.
 VISIBLE_OUTPUT_TOOLS = {"RenderChart", "RenderAdvancedChart", "ReportMaturityScore", "GenerateScript", "GenerateDataReport",
                         "GenerateHtmlPresentation", "GenerateMaturityReport", "ApplyAzureChange", "PublishFAQ", "SuggestFollowUp"}
@@ -175,6 +177,21 @@ def split_user_message(raw: str | None) -> tuple[str | None, str | None]:
 
 def normalize(text) -> str:
     return re.sub(r"\s+", " ", CITATION.sub("", text if isinstance(text, str) else "")).strip()
+
+
+def likely_probes(records: list[dict]) -> set[str]:
+    """Conversations that look like a script rather than a person: an anonymous owner whose only conversation is one
+    question, sent without any browser telemetry, that another such owner also asked within PROBE_WINDOW. A person whose
+    browser blocks telemetry can look the same, so these are marked and counted, never left out."""
+    conversations = Counter(record["owner"] for record in records)
+    asked: dict[str, list] = {}
+    for record in records:
+        turns = record["turns"]
+        if (record["ownerKind"] == "anonymous" and conversations[record["owner"]] == 1 and len(turns) == 1
+                and not record["clientCountries"] and not turns[0]["browser"] and turns[0]["question"]):
+            asked.setdefault(normalize(turns[0]["question"]).lower(), []).append((parse_time(turns[0]["at"]), record["conversation"]))
+    return {conversation for group in asked.values() for at, conversation in group
+            if any(other != conversation and abs(at - when) <= PROBE_WINDOW for when, other in group)}
 
 
 def message_text(item: dict) -> str:
@@ -770,6 +787,7 @@ union
                 "seconds": round((last - at).total_seconds(), 1),
                 # renderedLive: shown in the open conversation; switchedAway: the user was viewing another conversation
                 # when it finished (it shows when they return); severed: the live stream broke and the app recovers the saved answer.
+                # delivery "unseen": the browser tab was in the background when the complete answer finished; it shows on return.
                 # attachments: files or images the user attached to this message; attached images are not in the record.
                 "browser": {"firstTextSeconds": stream["firstTextSeconds"], "severed": stream["severed"],
                             "attachments": stream["attachments"],
@@ -847,7 +865,7 @@ union
             fetched = list(pool.map(fetch, candidates))
         self.mark("download transcripts")
 
-        kept, dropped = [], []
+        kept = []
         for candidate, body in fetched:
             if body is None:
                 excluded["deleted by the user"] += 1
@@ -867,12 +885,8 @@ union
                 continue
             record = {"conversation": self.p.guid(candidate["session"]), "owner": self.p.owner(candidate["owner"]),
                       "ownerKind": candidate["ownerKind"]} | self.p.deep(content)
-            characters = len(json.dumps(record, ensure_ascii=False))
-            if characters > args.max_chars:
-                excluded["record larger than --max-chars"] += 1
-                dropped.append({"turns": record["turnCount"], "characters": characters})
-                continue
-            kept.append((record, characters, candidate, turns))
+            kept.append((record, len(json.dumps(record, ensure_ascii=False)), candidate, turns))
+        probes = likely_probes([record for record, *_ in kept])
         kept.sort(key=lambda item: str(item[0]["lastActivity"]), reverse=True)
         if args.latest:
             kept = kept[: args.latest]
@@ -916,7 +930,7 @@ union
                                        if (c.get("coverage") or {}).get("state") in ("failed", "throttled", "access_required")),
                 "partialToolCalls": sum(1 for t in turns for c in t["toolCalls"] if (c.get("coverage") or {}).get("state") == "partial"),
                 "turnsWithError": sum(1 for t in turns if t["errors"]), "turnsWithoutAnswer": sum(1 for t in turns if not t["answers"]),
-                "userRatings": record["userRatings"], "characters": characters,
+                "userRatings": record["userRatings"], "characters": characters, "likelyProbe": record["conversation"] in probes,
                 "firstQuestion": bounded(next((t["question"] for t in turns if t["question"]), None), 160),
             })
         with open(out / "manifest.jsonl", "w", encoding="utf-8") as handle:
@@ -932,9 +946,10 @@ union
             "byOwnerKind": dict(Counter(r["ownerKind"] for r in manifest)),
             "clientCountryKnown": sum(1 for r in manifest if r["clientCountries"]),
             "byClientCountry": dict(Counter(c for r in manifest for c in r["clientCountries"] or []).most_common()),
-            "excludedCountries": args.exclude_country, "excluded": dict(excluded), "droppedAsTooLarge": dropped,
+            "excludedCountries": args.exclude_country, "excluded": dict(excluded),
+            "likelyProbes": sum(r["likelyProbe"] for r in manifest),
             "userRatings": {"up": sum(r["userRatings"]["up"] for r in manifest), "down": sum(r["userRatings"]["down"] for r in manifest)},
-            "limits": {"maxChars": args.max_chars, "maxToolResult": args.max_tool_result, "maxArguments": args.max_arguments},
+            "limits": {"maxToolResult": args.max_tool_result, "maxArguments": args.max_arguments},
             "diagnostics": args.diagnostics, "contentPseudonymised": not args.no_redact_content,
             "seconds": round(time.time() - self.started, 1), "phaseSeconds": self.phases,
         }
@@ -949,8 +964,6 @@ def main():
     parser.add_argument("--latest", type=int, default=0, help="Only the N most recently active conversations (default: all)")
     parser.add_argument("--environment", help="azd environment name (default: the default environment)")
     parser.add_argument("--agent-home", help="The app's AGENT_HOME under /home (default: /home/copilot when present, else read from the app settings)")
-    parser.add_argument("--max-chars", type=int, default=300_000,
-                        help="Leave out conversations whose rating record is longer (default 300,000 characters, about 75,000 tokens)")
     parser.add_argument("--max-tool-result", type=int, default=6_000, help="Characters kept of each tool result (default 6,000)")
     parser.add_argument("--max-arguments", type=int, default=8_000, help="Characters kept of each tool call's arguments (default 8,000)")
     parser.add_argument("--max-context", type=int, default=4_000, help="Characters kept of each injected context block (default 4,000)")
