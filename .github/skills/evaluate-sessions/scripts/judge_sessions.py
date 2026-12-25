@@ -158,17 +158,15 @@ def part_key(row: dict) -> tuple:
     return row["conversation"], part.get("firstTurn"), part.get("lastTurn"), part.get("of")
 
 
-def combine_parts(rows: list[dict], too_large: dict[str, list[int]]) -> tuple[list[dict], int]:
-    """One row per conversation, so a long chat rated in several parts does not outweigh the others, and the number of
-    conversations left out because a part has no verdict yet or a turn is too large to rate: a score of some of its turns
-    is not the conversation's."""
+def combine_parts(rows: list[dict], too_large: dict[str, list[int]]) -> list[dict]:
+    """One row per conversation, so a long chat rated in several parts does not outweigh the others. A conversation with a
+    part that has no verdict yet or a turn too large to rate is left out: a score of some of its turns is not its own."""
     grouped: dict[str, list] = {}
     for row in rows:
         grouped.setdefault(row["conversation"], []).append(row)
-    combined, partly_rated = [], len(too_large.keys() - grouped.keys())
+    combined = []
     for conversation, parts in grouped.items():
         if conversation in too_large or len(parts) < parts[0].get("part", {}).get("of", 1):
-            partly_rated += 1
             continue
         if len(parts) == 1:
             combined.append(parts[0])
@@ -184,14 +182,16 @@ def combine_parts(rows: list[dict], too_large: dict[str, list[int]]) -> tuple[li
             "userGoal": lowest["userGoal"], "summary": f"Lowest of {len(parts)} parts ({lowest['score']}): {lowest['summary']}",
             "problems": [problem for row in parts for problem in row["problems"]],
         })
-    return combined, partly_rated
+    return combined
 
 
 def summarize(export: Path, too_large: dict[str, list[int]] | None = None) -> dict:
     ratings_path = export / "ratings.jsonl"
     rows = [json.loads(line) for line in ratings_path.read_text(encoding="utf-8").splitlines() if line.strip()] if ratings_path.exists() else []
     verdicts = len(rows)
-    rows, partly_rated = combine_parts(rows, too_large or {})
+    exported = {path.stem for path in (export / "conversations").glob("*.json")}
+    known = exported | {row["conversation"] for row in rows}
+    rows = combine_parts(rows, too_large or {})
     manifest = {}
     if (export / "manifest.jsonl").exists():
         for line in (export / "manifest.jsonl").read_text(encoding="utf-8").splitlines():
@@ -217,9 +217,9 @@ def summarize(export: Path, too_large: dict[str, list[int]] | None = None) -> di
     lowest = sorted(rows, key=lambda row: (row["score"], -row.get("turns", 0)))[:20]
     summary = {
         "rated": len(rows),
-        "partlyRated": partly_rated,
+        "notFullyRated": len(known - {row["conversation"] for row in rows}),
         "verdicts": verdicts,
-        "conversations": len(list((export / "conversations").glob("*.json"))),
+        "conversations": len(exported),
         "meanScore": round(statistics.mean(scores), 2) if scores else None,
         "medianScore": statistics.median(scores) if scores else None,
         "likelyProbes": len(scores) - len(people),
@@ -325,8 +325,8 @@ def main():
         list(pool.map(judge, todo))
     summary = summarize(export, too_large)
     log(f"done in {time.time() - started:.0f} s; failed verdicts: {dict(failures) or 0} (rerun to retry)")
-    if summary["partlyRated"]:
-        log(f"{summary['partlyRated']} conversations are not fully rated and are left out of the figures until a rerun rates the rest (a turn over --max-chars needs a larger one)")
+    if summary["notFullyRated"]:
+        log(f"{summary['notFullyRated']} conversations are not fully rated and are left out of the figures until a rerun rates the rest (a turn over --max-chars needs a larger one)")
     log("mean {meanScore} ({meanScoreWithoutLikelyProbes} without {likelyProbes} likely probes), median {medianScore}, histogram {histogram}, classifications {byClassification}".format(**summary))
     log("problem categories (conversations): " + ", ".join(f"{k} {v['conversations']}" for k, v in summary["problemCategories"].items()))
 

@@ -67,6 +67,15 @@ public sealed class ArtifactTests
     [InlineData("Write-Host 'Pr\u00EAt'\nWrite-Host 'V\u00E9rifier l\u2019envoi'\n", "line 2: The string is missing the terminator: '.", "typographic quotes")]
     [InlineData("if ($true) {\n  Write-Host 'open'\n", "line 1: Missing closing '}'", null)]
     [InlineData("$name = 'a'\nInvoke-Command { $using:name.ToString() }\n", "line 2: Expression is not allowed in a Using expression.", null)]
+    [InlineData("param(\n  [ValidateSet($regions)][string]$Region\n)\n", "line 2: Attribute argument must be a constant", null)]
+    // Errors that can follow from an unknown type are still the script's when no type is unknown.
+    [InlineData("param([ValidateSet([System.Enum]::GetNames([System.DayOfWeek]))][string]$Day)\n", "line 1: Attribute argument must be a constant", null)]
+    [InlineData("param([ValidateRange([datetime]::Today, [datetime]::MaxValue)][datetime]$From)\n", "line 1: Attribute argument must be a constant", null)]
+    [InlineData("param([ValidatePattern(\"^Microsoft.Compute::$kind$\")][string]$Name)\n", "line 1: Attribute argument must be a constant", null)]
+    [InlineData("enum Tier { Basic; Standard }\nfunction New-Plan { param([ValidateSet([tier]::Basic)][string]$Tier) }\n", "line 2: Attribute argument must be a constant", null)]
+    [InlineData("class Limits { static [int] $Max = 5 }\nfunction Get-Plan { param([ValidateRange(1, [Limits]::Max)][int]$Count) }\n", "line 2: Attribute argument must be a constant", null)]
+    [InlineData("class Known { [Synthetic.Type] $Value }\nenum Environment : string { Dev; Prod }\n", "line 2: 'string' is not a valid underlying type for enums", null)]
+    [InlineData("class Known { [Synthetic.Type] $Value }\n[DscResource()] class Setting { [DscProperty(Key)] [string] $Key; [Setting] Get() { return $this } [bool] Test() { return $true } }\n", "line 2: The DSC resource 'Setting' is missing a Set method", null)]
     [InlineData("<#\nUsing the wrong quote broke this script.\n#>\nWrite-Host \"\nUsing it\n\"\nWrite-Host 'open\n", "line 7: The string is missing the terminator: '.", null)]
     public async Task PowerShellScriptsThatDoNotParseAreReturnedForCorrection(string content, string error, string? hint)
     {
@@ -86,6 +95,9 @@ public sealed class ArtifactTests
     [InlineData("#Requires -Modules Az.Accounts\nusing namespace System.Collections.Generic   # for List[T]\nusing namespace System.Text <# for StringBuilder #>\n\n[CmdletBinding(SupportsShouldProcess)]\nparam([string]$Name)\n$list = [List[string]]::new()\n")]
     [InlineData("Invoke-Command -ComputerName $Name -ScriptBlock { $using:configuration; \"$using:name $(${using:name})\"; Get-Item @using:arguments }\nWrite-Host \"using module and configuration are words\"\n")]
     [InlineData("$note = \"| `Using reservations` | yes |\"\n")]
+    // Types from a module only the user's machine has, with the follow-on errors PowerShell reports for them.
+    [InlineData("[Synthetic.Module.Attr()] class Finding { [Synthetic.Attr()] [string] $Name; [Synthetic.Attr()] [void] Send() { } }\n[Synthetic.Attr()] enum Level { Low }\n")]
+    [InlineData("param([Parameter(ParameterSetName = [Synthetic.Sets]::One)][string]$Name)\nclass Finding { [ValidateRange([Synthetic.Limits]::Low, 5)][int]$Rank }\nenum Level : Synthetic.Number { Low }\n[DscResource()] class Setting : Synthetic.Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
     public async Task PowerShellScriptsThatParsePass(string content) =>
         Assert.Empty(await PowerShellSyntax.CheckAsync(content, TimeSpan.FromSeconds(60), default) ?? throw new InvalidOperationException("The script was not checked."));
 
@@ -128,7 +140,12 @@ public sealed class ArtifactTests
     [InlineData("<# note #> using module ./synthetic.psm1\n[CmdletBinding()]\nparam([string]$Name)\n")]
     [InlineData("[DscLocalConfigurationManager()] configuration Synthetic { Node localhost { } }\n")]
     [InlineData("# note\rusing module ./synthetic.psm1\r[CmdletBinding()]\rparam([string]$Name)\r")]
-    public async Task PowerShellScriptsThatNeedAModuleToParseAreDeliveredUnchecked(string content) =>
+    // Valid as written, but the check's own spelling would give two names one form.
+    [InlineData("param($using, $usinq)\n")]
+    [InlineData("@{ Configuration = 1; ConfiguratioQ = 2 }\n")]
+    // Windows PowerShell and Azure Automation run workflows; PowerShell 7's parser refuses them.
+    [InlineData("workflow Stop-Vms { foreach -parallel ($vm in $vms) { inlineScript { Stop-AzVM -Name $using:vm } } }\n")]
+    public async Task PowerShellScriptsThatCannotBeJudgedHereAreDeliveredUnchecked(string content) =>
         Assert.Null(await PowerShellSyntax.ErrorAsync(content, default));
 
     // The parser's time grows with the square of the nesting. The check used to stop waiting while the parser ran on.

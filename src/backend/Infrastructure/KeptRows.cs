@@ -17,21 +17,27 @@ internal sealed record KeptRows(List<string> Properties, IReadOnlyList<JsonNode?
     private const int MaxColumns = 50;
     private const int MaxSheets = 10;
 
-    // Cells hold the source's own characters: the default encoder writes é, & and ' as \u escapes.
-    private static readonly JsonSerializerOptions Plain = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    // What a filled sheet's "columns", "rows" and "sourceRowCount" add around their values, and a row's brackets.
+    private const int SheetCharacters = 50, RowCharacters = 2;
+
+    /// <summary>
+    /// How a report's data is written, here and to the exporter: with the source's own characters, because the default
+    /// encoder's six-character \u escapes would make a payload several times the size that was checked.
+    /// </summary>
+    internal static readonly JsonSerializerOptions Plain = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     /// <summary>
     /// Replaces every sheet's rowsFrom with the columns and rows kept under that name. Returns what to correct, or null,
-    /// and the numbers of the sheets whose source read was incomplete. <paramref name="written"/> is the length of the
-    /// payload as the model wrote it, which counts towards the same limit as the rows filled in here.
+    /// and the numbers of the sheets whose source read was incomplete. The size limit holds for the filled report, with
+    /// everything the model wrote.
     /// </summary>
-    internal static (string? Problem, List<int> Incomplete) Expand(JsonObject data, int written)
+    internal static (string? Problem, List<int> Incomplete) Expand(JsonObject data)
     {
         List<int> incomplete = [];
         if (data["sheets"] is not JsonArray sheets) return (null, incomplete);
         if (sheets.Count > MaxSheets) return ($"a report holds at most {MaxSheets} sheets.", incomplete);
         var planned = new List<(JsonObject Sheet, KeptRows Kept, List<(string Property, string Header)> Columns)>();
-        long rows = sheets.Sum(sheet => sheet is JsonObject item && item["rows"] is JsonArray own ? own.Count : 0), characters = written;
+        long rows = sheets.Sum(sheet => sheet is JsonObject item && item["rows"] is JsonArray own ? own.Count : 0), characters = data.ToJsonString(Plain).Length;
         for (var index = 0; index < sheets.Count; index++)
         {
             if (sheets[index] is not JsonObject sheet || !sheet.ContainsKey("rowsFrom")) continue;
@@ -46,7 +52,8 @@ internal sealed record KeptRows(List<string> Properties, IReadOnlyList<JsonNode?
             if (columns.Count > MaxColumns) return ($"{where}: a sheet holds at most {MaxColumns} columns; name the ones to show in columns.", incomplete);
             rows += kept.Rows.Count;
             if (rows > MaxRows) return ($"{where} brings the report to {rows:N0} rows and it holds {MaxRows:N0}; filter or aggregate.", incomplete);
-            characters += columns.Sum(column => column.Header.Length + 3L) + columns.GroupBy(column => column.Property).Sum(column => column.Count() * kept.Size(column.Key));
+            characters += SheetCharacters + kept.Rows.Count * RowCharacters + columns.Sum(column => JsonSerializer.Serialize(column.Header, Plain).Length + 1L)
+                + columns.GroupBy(column => column.Property).Sum(column => column.Count() * kept.Size(column.Key));
             if (characters > RowKeeper.MaxCharacters) return ($"{where} brings the report over {RowKeeper.MaxCharacters / 1024 / 1024} MB; choose fewer columns or rows.", incomplete);
             planned.Add((sheet, kept, columns));
             if (kept.Partial) incomplete.Add(index + 1);
@@ -107,6 +114,7 @@ internal sealed partial class RowKeeper
     private readonly string _name;
     private readonly KeptResult? _before;
     private readonly int? _round = FunctionInvokingChatClient.CurrentContext?.Iteration;
+    private readonly bool _scheduled = ToolExecutionContext.Current?.Turn?.IsScheduled == true;
     private readonly JsonNode?[] _results;
     private readonly bool[] _received;
     private volatile bool _partial;
@@ -158,11 +166,15 @@ internal sealed partial class RowKeeper
             : $"\nRows not kept for a report: {reason}.";
     }
 
-    /// <summary>Whether this response's rows are all kept, so a cut view of them needs no other read.</summary>
-    internal bool Holds(int index) => _kept && _received[index];
+    // A scheduled run answers for what its model saw: a condition checked against a cut view must not count as complete
+    // evidence, which would let the run report success and pause its job, so its results keep the marks of a partial read.
+    private bool ViewIsEnough => _kept && !_scheduled;
 
-    /// <summary>What the model sees of a response: a cut view of kept rows is not a truncated read.</summary>
-    internal string Shown(string text) => !_kept ? text
+    /// <summary>Whether this response's rows are all kept, so a cut view of them needs no other read.</summary>
+    internal bool Holds(int index) => ViewIsEnough && _received[index];
+
+    /// <summary>What the model sees of a response: in a chat, a cut view of kept rows is not a truncated read.</summary>
+    internal string Shown(string text) => !ViewIsEnough ? text
         : text.Replace("\nResult truncated: ", "\nShown in part: ", StringComparison.Ordinal).Replace("\nResult truncated to the ", "\nShown in part, cut to the ", StringComparison.Ordinal);
 
     /// <summary>The tool result with what was kept, or why nothing was.</summary>

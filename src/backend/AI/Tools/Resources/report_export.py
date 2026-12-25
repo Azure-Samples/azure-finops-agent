@@ -4,6 +4,7 @@ import html
 import io
 import json
 import math
+import re
 import sys
 
 
@@ -26,6 +27,25 @@ CHART_TYPES = ("bar", "horizontal_bar", "line", "pie")
 PALETTE = ("#0f6cbd", "#c239b3", "#13a10e", "#ca5010", "#8764b8", "#038387", "#986f0b", "#d13438", "#5c2e91", "#e3008c", "#498205", "#4f6bed")
 MAX_TEXT = 4000
 INCOMPLETE = "Incomplete source read: rows may be missing"
+# Excel's limit for a cell, counted in UTF-16 units. openpyxl cuts a longer text without saying so.
+MAX_WORKBOOK_CELL = 32767
+# Characters XML cannot hold, such as the terminal colour codes in container logs.
+NOT_IN_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def workbook_text(value):
+    """The same data without the invisible characters a workbook cannot hold."""
+    if isinstance(value, str):
+        return NOT_IN_XML.sub("", value)
+    if isinstance(value, list):
+        return [workbook_text(item) for item in value]
+    if isinstance(value, dict):
+        return {key: workbook_text(item) for key, item in value.items()}
+    return value
+
+
+def fits_workbook(cell):
+    return not isinstance(cell, str) or len(cell) <= MAX_WORKBOOK_CELL // 2 or len(cell.encode("utf-16-le", "surrogatepass")) // 2 <= MAX_WORKBOOK_CELL
 
 
 def check_text_and_chart(where, sheet):
@@ -245,6 +265,9 @@ def render(request):
     sheets = data["sheets"]
     if not isinstance(sheets, list) or not 1 <= len(sheets) <= 10:
         raise ValueError("Provide 1 to 10 sheets")
+    workbook_format = request["format"] == "xlsx"
+    if workbook_format:
+        sheets = workbook_text(sheets)
     total = 0
     for number, sheet in enumerate(sheets, 1):
         where = f"Sheet {number} ({sheet.get('name') or 'unnamed'})" if isinstance(sheet, dict) else f"Sheet {number}"
@@ -255,6 +278,8 @@ def render(request):
             raise ValueError(f"{where}: provide 1 to 50 named columns")
         if len(set(columns)) != len(columns):
             raise ValueError(f"{where}: column names must be unique")
+        if workbook_format and not all(fits_workbook(safe_cell(column)) for column in columns):
+            raise ValueError(f"{where}: a column name is longer than the {MAX_WORKBOOK_CELL:,} characters a workbook cell holds; shorten it")
         if not isinstance(rows, list):
             raise ValueError(f"{where}: rows must be a list of rows")
         for index, row in enumerate(rows, 1):
@@ -270,7 +295,8 @@ def render(request):
         for index, row in enumerate(rows, 1):
             for value in row:
                 try:
-                    safe_cell(value)
+                    if not fits_workbook(safe_cell(value)) and workbook_format:
+                        raise ValueError(f"a value has {len(value):,} characters and a workbook cell holds {MAX_WORKBOOK_CELL:,}; create CSV or HTML, or have the query return only the fields the file needs")
                 except ValueError as error:
                     raise ValueError(f"{where}: row {index}: {error}") from None
         check_text_and_chart(where, sheet)
@@ -349,7 +375,7 @@ def render(request):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(render(json.loads(sys.stdin.read()))))
+        print(json.dumps(render(json.loads(sys.stdin.buffer.read()))))
     except ValueError as error:
         # The message names the sheet, row or limit to fix; it never echoes cell values.
         print(json.dumps({"ok": False, "error": f"Invalid report data: {error}"}))

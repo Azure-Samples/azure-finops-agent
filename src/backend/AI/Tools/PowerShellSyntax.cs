@@ -40,7 +40,7 @@ internal static partial class PowerShellSyntax
         return $"The PowerShell script does not parse, so no file was created. {string.Join(" ", lines)}{more}{quotes} Correct the script and call GenerateScript again.";
     }
 
-    /// <summary>The worker's findings, or null when it did not finish or the script needs files to parse. Cancelling the turn throws.</summary>
+    /// <summary>The worker's findings, or null when it did not finish or the script cannot be judged here. Cancelling the turn throws.</summary>
     internal static async Task<Finding[]?> CheckAsync(string script, TimeSpan timeout, CancellationToken cancellationToken)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -120,10 +120,34 @@ internal static partial class PowerShellSyntax
     private static Finding[]? Parse(string script)
     {
         if (Checkable(script) is not { } text) return null;
-        Parser.ParseInput(text, out _, out var errors);
-        // A class can use a type from a module that only the user's machine has.
-        return [.. errors.Where(error => error.ErrorId != "TypeNotFound").Select(error => new Finding(error.Extent.StartLineNumber,
+        var parsed = Parser.ParseInput(text, out _, out var errors);
+        // Windows PowerShell and Azure Automation run workflows; this parser does not know their language.
+        if (errors.Any(error => error.ErrorId == "WorkflowNotSupportedInPowerShellCore")) return null;
+        return [.. errors.Where(error => !DependsOnUnknownType(error, errors, parsed)).Select(error => new Finding(error.Extent.StartLineNumber,
             Restore(error.Message.Split('\n')[0].TrimEnd())))];
+    }
+
+    // A script can use types from modules that only the user's machine has. Not knowing one is no error in the script, and
+    // neither is what follows from it: an attribute value read from it is not constant here, an enum on it has no known
+    // underlying type and a DSC resource's key or base class cannot be checked.
+    private static bool DependsOnUnknownType(ParseError error, ParseError[] errors, ScriptBlockAst parsed)
+    {
+        if (IsUnknownType(error)) return true;
+        if (error.ErrorId.StartsWith("ParameterAttributeArgumentNeedsToBeConstant", StringComparison.Ordinal))
+            return parsed.Find(node => node is MemberExpressionAst { Static: true, Expression: TypeExpressionAst type } and not InvokeMemberExpressionAst
+                && Contains(error.Extent, node.Extent) && type.TypeName.GetReflectionType() is null && !IsDefinedHere(type.TypeName), true) is not null;
+        return (error.ErrorId == "InvalidUnderlyingType" || error.ErrorId.StartsWith("DscResource", StringComparison.Ordinal))
+            && parsed.Find(node => node is TypeDefinitionAst && Contains(node.Extent, error.Extent)
+                && errors.Any(other => IsUnknownType(other) && Contains(node.Extent, other.Extent)), true) is not null;
+
+        static bool IsUnknownType(ParseError error) =>
+            error.ErrorId is "TypeNotFound" or "TypeNotFoundWithMessage" or "CustomAttributeTypeNotFound" or "AmbiguousTypeReference";
+
+        // The script's own classes and enums have no reflection type while it is only parsed, and PowerShell refuses them there too.
+        bool IsDefinedHere(ITypeName type) =>
+            parsed.Find(node => node is TypeDefinitionAst definition && definition.Name.Equals(type.FullName, StringComparison.OrdinalIgnoreCase), true) is not null;
+
+        static bool Contains(IScriptExtent outer, IScriptExtent inner) => outer.StartOffset <= inner.StartOffset && inner.EndOffset <= outer.EndOffset;
     }
 
     // While it only parses, PowerShell opens the file or module a "using module" or "using assembly" statement names and
@@ -150,11 +174,13 @@ internal static partial class PowerShellSyntax
     /// <summary>
     /// The script as it can be parsed without loading anything, or null when a statement needs its module or resources:
     /// without them what follows looks wrong, so such a script is delivered unchecked instead of being rejected for it.
+    /// So is one that already uses a misspelling, which would turn two of its names into one.
     /// PowerShell's own tokens of the misspelled script tell statements from text, and give back the two uses that load
     /// nothing and that its other rules depend on: "using namespace" and the $using: scope.
     /// </summary>
     internal static string? Checkable(string script)
     {
+        if (script.Contains(NeutralUsing, StringComparison.OrdinalIgnoreCase) || script.Contains(NeutralConfiguration, StringComparison.OrdinalIgnoreCase)) return null;
         var neutral = Neutralize(script);
         var parsed = Parser.ParseInput(neutral, out var tokens, out _);
         var text = new StringBuilder(neutral);

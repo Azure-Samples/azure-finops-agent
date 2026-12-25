@@ -1,9 +1,12 @@
 using System.IO.Compression;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Xml.Linq;
+using AzureFinOps.Dashboard.AI;
 using AzureFinOps.Dashboard.AI.Tools;
 using AzureFinOps.Dashboard.Auth;
 using AzureFinOps.Dashboard.Infrastructure;
+using AzureFinOps.Dashboard.Jobs;
 using Microsoft.Extensions.AI;
 
 namespace Dashboard.Tests;
@@ -179,12 +182,92 @@ public sealed class KeptRowsTests
         Assert.Contains("over 2 MB", await Report("csv", "{\"sheets\":[{\"rowsFrom\":\"nested\",\"columns\":[\"tags\",\"tags\"]}]}"));
     }
 
+    // The checked size left out what separates rows and columns, and the payload spelled every accented letter as six characters.
+    [Theory]
+    [InlineData("{\"name\":\"Zo\u00EB & S\u00F8n's \uD83D\uDE00\",\"tags\":{\"\u00E9\":\"\\\"\\\\\"}}", "{\"name\":\"N\u00E5vn\",\"tags\":\"M\u00E6rker\"}")]
+    [InlineData("{\"a\":1}", "[\"a\"]")]
+    public void TheCheckedSizeCoversThePayload(string row, string columns)
+    {
+        using var turn = new ToolExecutionContext("kept", 101, default);
+        Keep($"HTTP 200 OK\n{{\"data\":[{string.Join(',', Enumerable.Repeat(row, 500))}]}}", "data", "all", out _);
+        var authored = new string('\u00E9', 1_000);
+        long Payload(int letters, out string? problem)
+        {
+            var report = JsonNode.Parse($"{{\"title\":\"{authored}{new string('x', letters)}\",\"sheets\":[{{\"rowsFrom\":\"all\",\"columns\":{columns}}}]}}")!.AsObject();
+            (problem, _) = KeptRows.Expand(report);
+            return report.ToJsonString(KeptRows.Plain).Length;
+        }
+
+        var size = Payload(0, out var problem);
+        Assert.Null(problem);
+        // One character over the limit is refused, and the count is close enough not to refuse a report that fits.
+        Payload(RowKeeper.MaxCharacters - (int)size + 1, out problem);
+        Assert.Contains("over 2 MB", problem);
+        Payload(RowKeeper.MaxCharacters - (int)size - 200, out problem);
+        Assert.Null(problem);
+    }
+
+    // The report tool hands its data to the exporter as UTF-8, whatever the platform's own encoding is.
+    [Fact]
+    public async Task AccentedRowsReachTheFileUnchanged()
+    {
+        using var turn = new ToolExecutionContext("kept", 101, default);
+        Keep("HTTP 200 OK\n{\"data\":[{\"name\":\"Pr\u00EAt \u6771\u4EAC \uD83D\uDE00\"}]}", "data", "names", out _);
+        Assert.Contains("Pr\u00EAt \u6771\u4EAC \uD83D\uDE00", await Report("csv", "{\"sheets\":[{\"rowsFrom\":\"names\"}]}"));
+        Assert.Contains("Pr\u00EAt \u6771\u4EAC", await Report("csv", "{\"sheets\":[{\"columns\":[\"name\"],\"rows\":[[\"Pr\u00EAt \u6771\u4EAC\"]]}]}"));
+    }
+
+    // A scheduled run's answer rests on what its model saw: rows it never saw could still meet the condition it reports on.
+    [Theory]
+    [InlineData(true, "failed")]
+    [InlineData(false, "goal_achieved")]
+    public async Task AScheduledRunCannotSucceedOnACutViewOfKeptRows(bool cut, string expected)
+    {
+        Assert.True(TurnExecution.TryBegin(Guid.NewGuid().ToString(), 101, null, out var turn));
+        try
+        {
+            turn.IsScheduled = true;
+            using var context = new ToolExecutionContext(turn.SessionId, 101, default);
+            Task<string> Send(string url, CancellationToken _) => Task.FromResult(
+                $"HTTP 200 OK\n{{\"value\":[{string.Join(',', Enumerable.Range(0, cut ? 1_200 : 2).Select(index => $"{{\"name\":\"synthetic-{url[1..]}-{index:0000}-{new string('x', 30)}\"}}"))}]}}");
+            string[] urls = ["/a", "/b", "/c", "/d"];
+            var one = RowKeeper.For("one", 1)!;
+            var several = RowKeeper.For("several", urls.Length)!;
+            string[] results =
+            [
+                one.Finish(AzureQueryTools.Crop(await Send("/a", default), "value.Select(v => new { v.name })", null, default, one)),
+                several.Finish(await AzureQueryTools.FanOutAsync(urls, "GET", null, "value.Select(v => new { v.name })", Send, default, null, several)),
+            ];
+            Assert.Equal(["one", "several"], context.KeptRows.Keys.Order());
+
+            foreach (var (index, result) in results.Index())
+            {
+                turn.ToolEvidence.Clear();
+                turn.RecordToolStart(new("call" + index, "QueryAzure", "{}"));
+                turn.RecordToolResult(new("call" + index, true, result, null));
+                Assert.Equal(expected, JobRunOutcome.Validate(new("goal_achieved", "Synthetic", ["QueryAzure"], null, null), turn, "Synthetic answer", DateTimeOffset.UtcNow).Status);
+            }
+        }
+        finally { turn.ConfirmTerminal(); await turn.FinishAsync(); }
+    }
+
     [Fact]
     public async Task NestedValuesKeepTheirCharacters()
     {
         using var turn = new ToolExecutionContext("kept", 101, default);
         Keep("HTTP 200 OK\n{\"data\":[{\"tags\":{\"owner\":\"Zoë & Søn's\"}}]}", "data", "tags", out _);
         Assert.Contains("Zoë & Søn's", await Report("csv", "{\"sheets\":[{\"rowsFrom\":\"tags\"}]}"));
+    }
+
+    // Each of these characters counted as six, so 5,000 short rows in Japanese were refused as too large for a report.
+    [Fact]
+    public async Task RowsAreMeasuredInTheirOwnCharacters()
+    {
+        using var turn = new ToolExecutionContext("kept", 101, default);
+        var note = new string('\u8CBB', 100);
+        Keep($"HTTP 200 OK\n{{\"data\":[{string.Join(',', Enumerable.Repeat($"{{\"note\":\"{note}\"}}", 5_000))}]}}", "data.Select(r => new { r.note })", "notes", out var shown);
+        Assert.Contains("5000 rows as notes (note)", shown);
+        Assert.Contains(note, await Report("csv", "{\"sheets\":[{\"rowsFrom\":\"notes\"}]}"));
     }
 
     [Fact]
