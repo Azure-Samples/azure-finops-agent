@@ -80,6 +80,51 @@ public sealed class KeptRowsTests
 
     private const string Sheet = "{\"source\":\"Synthetic\",\"sheets\":[{\"rowsFrom\":\"costs\"}]}";
 
+    // A source can say that it is incomplete below its root. A query's result does not show that, so the coverage line does.
+    [Fact]
+    public async Task ASourceThatSaysItIsIncompleteStaysPartialWhenItIsCropped()
+    {
+        using var turn = new ToolExecutionContext("kept", 101, default);
+        var items = string.Join(',', Enumerable.Range(0, 2_000).Select(index => $"{{\"name\":\"synthetic-resource-{index:0000}\"}}"));
+        var response = $"HTTP 200 OK\n{{\"results\":{{\"partial\":true}},\"items\":[{items}]}}";
+        Assert.True(EvidenceInspector.Inspect(response).Partial);
+
+        Keep(response, "items.Select(r => new { r.name })", "costs", out var kept);
+        Assert.Contains("Shown in part: ", kept);
+        Assert.Contains("rows may be missing", kept);
+        var combined = await AzureQueryTools.FanOutAsync(["/a", "/b"], "GET", null, null, (_, _) => Task.FromResult(response), default, "responses.Sum(r => r.items.Count())");
+        Assert.EndsWith("Combined result:\n4000", combined);
+        foreach (var shown in new[] { kept, combined, AzureQueryTools.Crop(response, "items.Count()", null, default), AzureQueryTools.Crop(response, null, null, default) })
+            Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, shown).State);
+    }
+
+    // A resource's own "complete" column marked the whole read, and every report made from it, as incomplete.
+    [Theory]
+    [InlineData("{\"totalRecords\":2,\"count\":2,\"data\":[{\"name\":\"vm-a\",\"complete\":false},{\"name\":\"vm-b\",\"complete\":true}],\"facets\":[],\"resultTruncated\":\"false\"}", "data")]
+    [InlineData("{\"rows\":[{\"name\":\"vm-a\",\"partial\":true},{\"name\":\"vm-b\",\"status\":\"unknown\"}]}", "rows")]
+    [InlineData("[{\"name\":\"vm-a\",\"status\":\"partial\"},{\"name\":\"vm-b\"}]", "it")]
+    [InlineData("{\"value\":[{\"name\":\"vm-a\",\"properties\":{\"complete\":false}},{\"name\":\"vm-b\"}]}", "value")]
+    public async Task AColumnNamedLikeACoverageMarkDoesNotMarkTheRead(string body, string list)
+    {
+        using var turn = new ToolExecutionContext("kept", 101, default);
+        var response = $"HTTP 200 OK\n{body}";
+        Keep(response, $"{list}.Select(r => new {{ r.name }})", "costs", out var kept);
+        Assert.DoesNotContain("rows may be missing", kept);
+        Assert.StartsWith("name\r\n", await Report("csv", Sheet));
+        var combined = await AzureQueryTools.FanOutAsync(["/a", "/b"], "GET", null, null, (_, _) => Task.FromResult(response), default, $"responses.Sum(r => r{(list == "it" ? "" : "." + list)}.Count())");
+        Assert.EndsWith("Combined result:\n4", combined);
+        foreach (var shown in new[] { kept, combined, AzureQueryTools.Crop(response, $"{list}.Count()", null, default) })
+            Assert.Equal("complete", EvidenceInspector.Classify("QueryAzure", true, shown).State);
+    }
+
+    // The host says under a cut body that it is cut, and a query's result no longer shows that notice.
+    [Fact]
+    public void ACutBodyStaysPartialWhenItIsCropped()
+    {
+        var response = "HTTP 200 OK\nfirst line\nsecond li\n\n[PARTIAL RESULT: showing first 1KB of 2KB. Narrow or aggregate the query before making a complete-coverage claim.]";
+        Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, AzureQueryTools.Crop(response, "lines.Take(1)", null, default)).State);
+    }
+
     // Rows cut only from the model's view were reported as a partial read, although the file holds every one of them.
     [Fact]
     public async Task RowsCutOnlyFromTheModelsViewAreNotAPartialRead()
@@ -124,6 +169,23 @@ public sealed class KeptRowsTests
         Keep(large, "data", "third", out var full);
         Assert.Contains("Rows not kept for a report: the result is too large", full);
         Assert.Equal(["other", "vms"], turn.KeptRows.Keys.Order());
+    }
+
+    // A refused or failed read left the rows an earlier call had kept under its name, so a report could show the wrong ones.
+    [Theory]
+    [InlineData("HTTP 403 Forbidden\n{\"error\":{\"code\":\"AuthorizationFailed\"}}", "data")]
+    [InlineData("HTTP 200 OK\n{\"data\":[{\"name\":\"vm-c\"}]}", "data.Selec(r => r.name)")]
+    [InlineData(null, "data")]
+    public async Task ACallThatKeepsNothingLeavesNoOlderRowsUnderItsName(string? response, string query)
+    {
+        using var turn = new ToolExecutionContext("kept", 101, default);
+        Keep(Vms, "data", "vms", out _);
+        Keep(Vms, "data", "others", out _);
+        // Without a response of its own, a case reads more rows than a report holds.
+        Keep(response ?? $"HTTP 200 OK\n{{\"data\":[{string.Join(',', Enumerable.Repeat("{\"name\":\"vm-c\"}", 5_001))}]}}", query, "vms", out var shown);
+
+        Assert.DoesNotContain("Kept whole", shown);
+        Assert.Contains("no rows are kept under that name in this turn (kept: others)", await Report("csv", "{\"sheets\":[{\"rowsFrom\":\"vms\"}]}"));
     }
 
     // A cached read finishes before the next parallel call starts, so only the model's response tells the two apart.
@@ -186,6 +248,8 @@ public sealed class KeptRowsTests
     [Theory]
     [InlineData("{\"name\":\"Zo\u00EB & S\u00F8n's \uD83D\uDE00\",\"tags\":{\"\u00E9\":\"\\\"\\\\\"}}", "{\"name\":\"N\u00E5vn\",\"tags\":\"M\u00E6rker\"}")]
     [InlineData("{\"a\":1}", "[\"a\"]")]
+    // The columns the sheet gives are replaced by the headers made from them, and both were counted.
+    [InlineData("{\"a\":1}", "{\"a\":\"A long header, given once and written once: ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------\"}")]
     public void TheCheckedSizeCoversThePayload(string row, string columns)
     {
         using var turn = new ToolExecutionContext("kept", 101, default);

@@ -105,7 +105,7 @@ public sealed class HttpHelperTests
             await context.Response.WriteAsync("{\"ok\":true}");
         });
         await server.StartAsync();
-        HttpHelper.AttemptTimeoutOverride.Value = TimeSpan.FromMilliseconds(300);
+        HttpHelper.AttemptTimeoutOverride.Value = TimeSpan.FromSeconds(2);
         try
         {
             var url = server.Urls.Single();

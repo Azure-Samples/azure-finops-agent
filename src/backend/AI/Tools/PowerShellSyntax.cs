@@ -123,29 +123,84 @@ internal static partial class PowerShellSyntax
         var parsed = Parser.ParseInput(text, out _, out var errors);
         // Windows PowerShell and Azure Automation run workflows; this parser does not know their language.
         if (errors.Any(error => error.ErrorId == "WorkflowNotSupportedInPowerShellCore")) return null;
-        return [.. errors.Where(error => !DependsOnUnknownType(error, errors, parsed)).Select(error => new Finding(error.Extent.StartLineNumber,
+        return [.. errors.Where(IsOwnError(text, parsed, errors)).Select(error => new Finding(error.Extent.StartLineNumber,
             Restore(error.Message.Split('\n')[0].TrimEnd())))];
     }
 
     // A script can use types from modules that only the user's machine has. Not knowing one is no error in the script, and
-    // neither is what follows from it: an attribute value read from it is not constant here, an enum on it has no known
-    // underlying type and a DSC resource's key or base class cannot be checked.
-    private static bool DependsOnUnknownType(ParseError error, ParseError[] errors, ScriptBlockAst parsed)
+    // neither is an error that would be gone if the type were known. Every other error is the script's own.
+    private static Func<ParseError, bool> IsOwnError(string text, ScriptBlockAst parsed, ParseError[] errors)
     {
-        if (IsUnknownType(error)) return true;
-        if (error.ErrorId.StartsWith("ParameterAttributeArgumentNeedsToBeConstant", StringComparison.Ordinal))
-            return parsed.Find(node => node is MemberExpressionAst { Static: true, Expression: TypeExpressionAst type } and not InvokeMemberExpressionAst
-                && Contains(error.Extent, node.Extent) && type.TypeName.GetReflectionType() is null && !IsDefinedHere(type.TypeName), true) is not null;
-        return (error.ErrorId == "InvalidUnderlyingType" || error.ErrorId.StartsWith("DscResource", StringComparison.Ordinal))
-            && parsed.Find(node => node is TypeDefinitionAst && Contains(node.Extent, error.Extent)
-                && errors.Any(other => IsUnknownType(other) && Contains(node.Extent, other.Extent)), true) is not null;
+        var unknown = errors.Where(IsUnknownType).Select(error => error.Extent).ToArray();
+        var definitions = parsed.FindAll(node => node is TypeDefinitionAst, true).Cast<TypeDefinitionAst>().ToArray();
+        var remaining = new Lazy<HashSet<(string, int)>>(() =>
+        {
+            Parser.ParseInput(WithUnknownValues(), out _, out var found);
+            return [.. found.Select(error => (error.ErrorId, error.Extent.StartOffset))];
+        });
+        return error => !IsUnknownType(error) && (error.ErrorId switch
+        {
+            "InvalidUnderlyingType" => !HoldsUnknown(error.Extent),
+            // Reported for the whole property, whose attributes can name unknown types of their own.
+            "DscResourceInvalidKeyProperty" => !definitions.SelectMany(definition => definition.Members).OfType<PropertyMemberAst>()
+                .Any(property => property.Extent.StartOffset == error.Extent.StartOffset && property.PropertyType is { } type && HoldsUnknown(type.Extent)),
+            // The method or key can be inherited from an unknown class.
+            "DscResourceMissingGetMethod" or "DscResourceMissingSetMethod" or "DscResourceMissingTestMethod" => !CanInherit(error),
+            // Only the value given to Key says whether a property is the key.
+            "DscResourceMissingKeyProperty" => !CanInherit(error) && !Lineage(error).SelectMany(type => type.Members).OfType<PropertyMemberAst>()
+                .SelectMany(property => property.Attributes).SelectMany(attribute => attribute.NamedArguments)
+                .Any(argument => argument.ArgumentName.Equals("Key", StringComparison.OrdinalIgnoreCase) && HoldsUnknown(argument.Argument.Extent)),
+            _ => !IsNotConstant(error) || Remains(error),
+        });
+
+        bool Remains(ParseError error) => remaining.Value.Contains((error.ErrorId, error.Extent.StartOffset));
+
+        bool CanInherit(ParseError error) => Lineage(error).Any(type => type.BaseTypes.Any(parent => HoldsUnknown(parent.Extent)));
+
+        // The class whose attribute the error is about, and the script's own classes it inherits from.
+        HashSet<TypeDefinitionAst> Lineage(ParseError error)
+        {
+            var found = new HashSet<TypeDefinitionAst>();
+            var next = new Stack<TypeDefinitionAst>(definitions.Where(definition => definition.Attributes.Any(attribute => Contains(attribute.Extent, error.Extent))));
+            while (next.TryPop(out var type))
+                if (found.Add(type))
+                    foreach (var parent in type.BaseTypes.SelectMany(parent => Definitions(parent.TypeName))) next.Push(parent);
+            return found;
+        }
+
+        // The script as it reads where the types exist: each value read from an unknown type is a constant of the same length.
+        string WithUnknownValues()
+        {
+            var characters = text.ToCharArray();
+            foreach (var value in parsed.FindAll(node => node is MemberExpressionAst { Static: true, Expression: TypeExpressionAst type, Member: StringConstantExpressionAst }
+                and not InvokeMemberExpressionAst && IsUnknown(type.TypeName), true))
+            {
+                for (var at = value.Extent.StartOffset; at < value.Extent.EndOffset; at++)
+                    if (characters[at] is not ('\r' or '\n')) characters[at] = 'x';
+                characters[value.Extent.StartOffset] = characters[value.Extent.EndOffset - 1] = '\'';
+            }
+            return new(characters);
+        }
+
+        bool IsUnknown(ITypeName type) => HoldsUnknown(type.Extent) || type.GetReflectionType() is null && !Definitions(type).Any();
+
+        // The script's own classes and enums have no reflection type while it is only parsed, but they are known inside the
+        // script block that defines them. Functions can each define one of the same name.
+        IEnumerable<TypeDefinitionAst> Definitions(ITypeName type) =>
+            definitions.Where(definition => definition.Name.Equals(type.FullName, StringComparison.OrdinalIgnoreCase) && Contains(Scope(definition).Extent, type.Extent));
+
+        static Ast Scope(Ast node)
+        {
+            do node = node.Parent; while (node is not ScriptBlockAst);
+            return node;
+        }
+
+        bool HoldsUnknown(IScriptExtent extent) => unknown.Any(type => Contains(extent, type));
 
         static bool IsUnknownType(ParseError error) =>
             error.ErrorId is "TypeNotFound" or "TypeNotFoundWithMessage" or "CustomAttributeTypeNotFound" or "AmbiguousTypeReference";
 
-        // The script's own classes and enums have no reflection type while it is only parsed, and PowerShell refuses them there too.
-        bool IsDefinedHere(ITypeName type) =>
-            parsed.Find(node => node is TypeDefinitionAst definition && definition.Name.Equals(type.FullName, StringComparison.OrdinalIgnoreCase), true) is not null;
+        static bool IsNotConstant(ParseError error) => error.ErrorId.StartsWith("ParameterAttributeArgumentNeedsToBeConstant", StringComparison.Ordinal);
 
         static bool Contains(IScriptExtent outer, IScriptExtent inner) => outer.StartOffset <= inner.StartOffset && inner.EndOffset <= outer.EndOffset;
     }

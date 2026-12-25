@@ -52,7 +52,7 @@ internal sealed record KeptRows(List<string> Properties, IReadOnlyList<JsonNode?
             if (columns.Count > MaxColumns) return ($"{where}: a sheet holds at most {MaxColumns} columns; name the ones to show in columns.", incomplete);
             rows += kept.Rows.Count;
             if (rows > MaxRows) return ($"{where} brings the report to {rows:N0} rows and it holds {MaxRows:N0}; filter or aggregate.", incomplete);
-            characters += SheetCharacters + kept.Rows.Count * RowCharacters + columns.Sum(column => JsonSerializer.Serialize(column.Header, Plain).Length + 1L)
+            characters += SheetCharacters - (sheet["columns"]?.ToJsonString(Plain).Length ?? 0) + kept.Rows.Count * RowCharacters + columns.Sum(column => JsonSerializer.Serialize(column.Header, Plain).Length + 1L)
                 + columns.GroupBy(column => column.Property).Sum(column => column.Count() * kept.Size(column.Key));
             if (characters > RowKeeper.MaxCharacters) return ($"{where} brings the report over {RowKeeper.MaxCharacters / 1024 / 1024} MB; choose fewer columns or rows.", incomplete);
             planned.Add((sheet, kept, columns));
@@ -112,7 +112,6 @@ internal sealed partial class RowKeeper
     private const int MaxPropertyCharacters = 8_000;
 
     private readonly string _name;
-    private readonly KeptResult? _before;
     private readonly int? _round = FunctionInvokingChatClient.CurrentContext?.Iteration;
     private readonly bool _scheduled = ToolExecutionContext.Current?.Turn?.IsScheduled == true;
     private readonly JsonNode?[] _results;
@@ -126,11 +125,15 @@ internal sealed partial class RowKeeper
     private RowKeeper(string name, int results)
     {
         _name = name;
-        _before = ToolExecutionContext.Current?.FindKept(name);
+        ToolExecutionContext.Current?.ReleaseKept(name, _round);
         _results = new JsonNode?[results];
         _received = new bool[results];
     }
 
+    /// <summary>
+    /// Null without a name. A call makes this before anything can refuse or fail it, because its name stops standing for
+    /// the rows an earlier call kept.
+    /// </summary>
     internal static RowKeeper? For(string? keepAs, int results) => string.IsNullOrWhiteSpace(keepAs) ? null : new(keepAs.Trim(), results);
 
     /// <summary>Why a read cannot keep rows under this name, or null. Checked before any request is sent.</summary>
@@ -158,7 +161,7 @@ internal sealed partial class RowKeeper
         if (_note is not null || !_received.Any(received => received)) return;
         var partial = _partial || _received.Any(received => !received);
         var (lists, reason) = Lists(partial);
-        reason ??= ToolExecutionContext.Current is { } turn ? turn.Keep(_name, new(lists, _characters, _round), _before) : "this call runs outside a conversation turn";
+        reason ??= ToolExecutionContext.Current is { } turn ? turn.Keep(_name, new(lists, _characters, _round)) : "this call runs outside a conversation turn";
         _kept = reason is null;
         _note = _kept
             ? $"\nKept whole for GenerateDataReport in this turn: {string.Join("; ", lists.Select(list => $"{list.Value.Rows.Count} rows as {list.Key}{(list.Value.Properties.Count == 0 ? "" : $" ({string.Join(", ", list.Value.Properties)})")}"))}. Give the name as the sheet's rowsFrom."

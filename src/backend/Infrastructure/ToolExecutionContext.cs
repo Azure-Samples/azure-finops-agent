@@ -56,23 +56,24 @@ internal sealed class ToolExecutionContext : IDisposable
         get { lock (_keeping) return _kept.Values.SelectMany(result => result.Lists).ToDictionary(StringComparer.Ordinal); }
     }
 
-    internal KeptResult? FindKept(string name)
+    /// <summary>
+    /// Drops what an earlier model response kept under the name when a new call takes it, so that a call which then fails,
+    /// or whose rows cannot be kept, never leaves older rows for a report. A parallel call of the same response keeps its
+    /// rows, also when it finished (from a cache) before this one began.
+    /// </summary>
+    internal void ReleaseKept(string name, int? round)
     {
-        lock (_keeping) return _kept.GetValueOrDefault(name);
+        lock (_keeping)
+            if (_kept.TryGetValue(name, out var kept) && (kept.Round is null || kept.Round != round)) _kept.Remove(name);
     }
 
-    /// <summary>
-    /// Keeps one call's result under its name and returns null, or returns why it was not kept. A later call replaces the
-    /// result it knew (<paramref name="before"/>), but parallel calls of one model response never overwrite each other's
-    /// rows, also when the first finished (from a cache) before the next began.
-    /// </summary>
-    internal string? Keep(string name, KeptResult result, KeptResult? before)
+    /// <summary>Keeps one call's result under its name and returns null, or returns why it was not kept.</summary>
+    internal string? Keep(string name, KeptResult result)
     {
         lock (_keeping)
         {
-            var current = _kept.GetValueOrDefault(name);
-            if (!ReferenceEquals(current, before) || current is { Round: { } round } && round == result.Round) return $"another call of the same response already kept its rows as {name}; repeat this read with a different keepAs";
-            if (_kept.Values.Sum(kept => kept.Characters) - (current?.Characters ?? 0) + result.Characters > KeptCharacterBudget) return TooLargeToKeep;
+            if (_kept.ContainsKey(name)) return $"another call of the same response already kept its rows as {name}; repeat this read with a different keepAs";
+            if (_kept.Values.Sum(kept => kept.Characters) + result.Characters > KeptCharacterBudget) return TooLargeToKeep;
             _kept[name] = result;
             return null;
         }

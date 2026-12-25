@@ -71,6 +71,35 @@ internal static partial class EvidenceInspector
             && total.TryGetInt64(out var totalRows) && count.TryGetInt64(out var rows) && rows < totalRows;
     }
 
+    /// <summary>
+    /// Whether a response says that it is itself incomplete: in the host's notice about cut text, at its root or in an object
+    /// around its results. The items of a list are data, so a resource with a "complete" column says nothing about the read.
+    /// </summary>
+    internal static bool SaysIncomplete(string response)
+    {
+        var (head, body) = ResponseShaper.SplitPreamble(response);
+        if (head.StartsWith("HTTP 202 ", StringComparison.Ordinal) || head.Contains("(PARTIAL RESULT: ", StringComparison.Ordinal)
+            || body.Contains("\n[PARTIAL RESULT: ", StringComparison.Ordinal)) return true;
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            return IsMarked(document.RootElement);
+        }
+        catch (JsonException) { return false; }
+
+        static bool IsMarked(JsonElement element) => element.ValueKind == JsonValueKind.Object
+            && (IncompletePage(element) || element.EnumerateObject().Any(property => property.Name switch
+            {
+                "complete" => property.Value.ValueKind == JsonValueKind.False,
+                "partial" => property.Value.ValueKind == JsonValueKind.True,
+                "status" or "outcome" => property.Value.ValueKind == JsonValueKind.String && property.Value.GetString() == "partial",
+                _ => HoldsCoverage(property.Name) && IsMarked(property.Value),
+            }));
+    }
+
+    private static bool HoldsCoverage(string name) =>
+        name is "_finops" or "sourceEvidence" or "results" or "resolution" or "coverage" or "rows" or "result" or "body";
+
     internal static (bool Success, bool Fresh, bool Partial) Inspect(string text)
     {
         var success = !string.IsNullOrWhiteSpace(text) && !text.StartsWith("Error", StringComparison.OrdinalIgnoreCase)
@@ -109,7 +138,7 @@ internal static partial class EvidenceInspector
                     if (value.GetString() is "failed" or "cancelled") success = false;
                     if (value.GetString() is "accepted" or "inProgress" or "dispatching" or "unknown" or "partial" or "ambiguous" or "missing") partial = true;
                 }
-                if (property.Name is "_finops" or "sourceEvidence" or "results" or "resolution" or "coverage" or "rows" or "result" or "body") Visit(value);
+                if (HoldsCoverage(property.Name)) Visit(value);
             }
         }
 

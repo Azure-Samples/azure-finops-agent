@@ -76,6 +76,14 @@ public sealed class ArtifactTests
     [InlineData("class Limits { static [int] $Max = 5 }\nfunction Get-Plan { param([ValidateRange(1, [Limits]::Max)][int]$Count) }\n", "line 2: Attribute argument must be a constant", null)]
     [InlineData("class Known { [Synthetic.Type] $Value }\nenum Environment : string { Dev; Prod }\n", "line 2: 'string' is not a valid underlying type for enums", null)]
     [InlineData("class Known { [Synthetic.Type] $Value }\n[DscResource()] class Setting { [DscProperty(Key)] [string] $Key; [Setting] Get() { return $this } [bool] Test() { return $true } }\n", "line 2: The DSC resource 'Setting' is missing a Set method", null)]
+    // An unknown type excuses only the errors that knowing it would remove, not others beside it.
+    [InlineData("param([ValidateRange([Synthetic.Limits]::Low + $n, 5)][int]$Rank)\n", "line 1: Attribute argument must be a constant", null)]
+    [InlineData("param([ValidateRange([Synthetic.Limits]::Low, 5)][int]$Rank,\n[ValidateSet([Synthetic.Limits]::Names())][string]$Name)\n", "line 2: Attribute argument must be a constant", null)]
+    [InlineData("[DscResource()] class Setting { [DscProperty(Key)] [string] $Key; [DscProperty()] [Synthetic.Type] $Value; [Setting] Get() { return $this } [bool] Test() { return $true } }\n", "line 1: The DSC resource 'Setting' is missing a Set method", null)]
+    [InlineData("[DscResource()] class Setting { [DscProperty(Key)] [Synthetic.Attr()] [hashtable] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 1: Invalid key property", null)]
+    [InlineData("function One { class Base : Synthetic.Root { } }\nclass Base { }\n[DscResource()] class Setting : Base { [DscProperty()] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 3: The DSC resource 'Setting' must have at least one key property", null)]
+    [InlineData("class Item { }\n[DscResource()] class Setting { [DscProperty(Key = [Item[]])] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 2: The DSC resource 'Setting' must have at least one key property", null)]
+    [InlineData("[DscResource()] class Setting { [DscProperty(NotConfigurable = [Synthetic.Flags]::Yes)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 1: The DSC resource 'Setting' must have at least one key property", null)]
     [InlineData("<#\nUsing the wrong quote broke this script.\n#>\nWrite-Host \"\nUsing it\n\"\nWrite-Host 'open\n", "line 7: The string is missing the terminator: '.", null)]
     public async Task PowerShellScriptsThatDoNotParseAreReturnedForCorrection(string content, string error, string? hint)
     {
@@ -98,6 +106,16 @@ public sealed class ArtifactTests
     // Types from a module only the user's machine has, with the follow-on errors PowerShell reports for them.
     [InlineData("[Synthetic.Module.Attr()] class Finding { [Synthetic.Attr()] [string] $Name; [Synthetic.Attr()] [void] Send() { } }\n[Synthetic.Attr()] enum Level { Low }\n")]
     [InlineData("param([Parameter(ParameterSetName = [Synthetic.Sets]::One)][string]$Name)\nclass Finding { [ValidateRange([Synthetic.Limits]::Low, 5)][int]$Rank }\nenum Level : Synthetic.Number { Low }\n[DscResource()] class Setting : Synthetic.Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("param([ValidateRange((\n[Synthetic.Limits]::Low -bor [Synthetic.Limits]::High), 5)][int]$Rank)\n")]
+    [InlineData("class Shared : Synthetic.Base { }\n[DscResource()] class Setting : Shared { [Setting] Get() { return $this } }\n[DscResource()] class Rule { [DscProperty(Key)] [Synthetic.Kind] $Key; [Rule] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("[DscResource()] class Setting { [DscProperty(Key = [Synthetic.Flags]::Yes)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("[DscResource()] class Setting { [DscProperty(Key = [int][Synthetic.Mode]::Open)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("[DscResource()] class Setting { [DscProperty(Key = (-1 * [Synthetic.Mode]::Open))] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("[DscResource()] class Setting { [DscProperty(Key = [Synthetic.Mode])] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("function One { class Base { } }\nfunction Two { class Base { [DscProperty(Key = [Synthetic.Mode]::Open)] [string] $Key }\n[DscResource()] class Setting : Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } } }\n")]
+    [InlineData("function One { enum Mode { Open } }\nfunction Two { param([ValidateRange([Mode]::Open, 5)][int]$Rank) }\n")]
+    [InlineData("function One { enum Mode { Open } }\n[DscResource()] class Setting { [DscProperty(Key = [Mode]::Open)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("class Base { [DscProperty(Key = [int][Synthetic.Mode]::Open)] [string] $Key }\n[DscResource()] class Setting : Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
     public async Task PowerShellScriptsThatParsePass(string content) =>
         Assert.Empty(await PowerShellSyntax.CheckAsync(content, TimeSpan.FromSeconds(60), default) ?? throw new InvalidOperationException("The script was not checked."));
 
@@ -149,13 +167,14 @@ public sealed class ArtifactTests
         Assert.Null(await PowerShellSyntax.ErrorAsync(content, default));
 
     // The parser's time grows with the square of the nesting. The check used to stop waiting while the parser ran on.
+    // This depth takes it several seconds; from about 6,500 it can reach its memory limit and end by itself instead.
     [Fact]
     public async Task AScriptThatStallsTheParserIsStoppedWithItsProcess()
     {
-        var stalling = string.Concat(Enumerable.Repeat("\"$(", 20_000));
+        var stalling = string.Concat(Enumerable.Repeat("\"$(", 5_000));
         var watch = Stopwatch.StartNew();
-        Assert.Null(await PowerShellSyntax.CheckAsync(stalling, TimeSpan.FromSeconds(3), default));
-        Assert.InRange(watch.Elapsed.TotalSeconds, 0, 20);
+        Assert.Null(await PowerShellSyntax.CheckAsync(stalling, TimeSpan.FromSeconds(1), default));
+        Assert.InRange(watch.Elapsed.TotalSeconds, 0.9, 20);
 
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(1));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PowerShellSyntax.CheckAsync(stalling, TimeSpan.FromSeconds(60), stop.Token));
