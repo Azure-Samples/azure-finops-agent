@@ -66,6 +66,21 @@ class SplitTests(unittest.TestCase):
         self.assertEqual([2], too_large)
         self.assertEqual([1, 3], [t["turn"] for part in parts for t in part["turns"]])
 
+    def test_a_turn_that_fits_without_all_the_background_is_still_rated(self):
+        long_answers = [turn(n, answer="long " * 1_000, context="[CONTEXT: signed in]") for n in range(1, 4)]
+        for room, expected in ((2_500, 2), (1_000, 0), (90, None)):
+            with self.subTest(room=room):
+                record = conversation("near", long_answers + [turn(4)])
+                bare = len(json.dumps(record | {"turns": [turn(4)]}, ensure_ascii=False))
+                record["turns"][3] = turn(4, filler=20_000 - bare - room)
+                parts, too_large = JUDGE.split_record(record, 20_000)
+                self.assertEqual([], too_large)
+                self.assertEqual([4], [t["turn"] for t in parts[-1]["turns"]])
+                self.assertLessEqual(len(json.dumps(parts[-1], ensure_ascii=False)), 20_000)
+                earlier = parts[-1].get("earlier")
+                self.assertEqual(expected, earlier and len(earlier["turns"]))
+                self.assertEqual(expected is not None, bool(earlier) and earlier["hostContext"] == "[CONTEXT: signed in]")
+
 
 class SummaryTests(unittest.TestCase):
     def summarize(self, rows, manifest=(), too_large=None):
@@ -88,6 +103,12 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(2, sum(summary["histogram"].values()))
         self.assertEqual({"partial": 1, "fulfilled": 1}, summary["byClassification"])
         self.assertEqual((1, 2), tuple(summary["problemCategories"]["slow_or_inefficient"][key] for key in ("conversations", "problems")))
+
+    def test_a_conversation_counts_only_when_every_part_has_a_verdict(self):
+        first = verdict("long", 9, 9, {"number": 1, "of": 2, "firstTurn": 1, "lastTurn": 9})
+        summary = self.summarize([first, verdict("short", 6)])
+        self.assertEqual((1, 1, 2, 6), tuple(summary[key] for key in ("rated", "partlyRated", "verdicts", "meanScore")))
+        self.assertEqual(["short"], [row["conversation"] for row in summary["lowest"]])
 
     def test_likely_probes_stay_in_the_mean_and_are_reported_apart(self):
         summary = self.summarize([verdict("probe", 10), verdict("person", 5)],

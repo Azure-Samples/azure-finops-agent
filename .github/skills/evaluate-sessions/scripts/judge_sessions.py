@@ -57,7 +57,7 @@ The record holds, per turn: question (the user's own words); hostContext (truste
 
 For toolCalls, coverage.state distinguishes complete, recovered after retry and confirmed absent (success=true) from partial, cached, not_fresh, pending, access_required, throttled and failed. Partial results retain their covered rows, not the missing scopes. A cached or incomplete read, an access prompt and a pending action are not necessarily failures of the answer; check the claim and later evidence. browser.delivery can distinguish rendered, recovered, switched_away and unseen. unseen means only that the browser tab was in the background when the complete answer finished: it was saved, is in the open conversation and shows when the user returns, so unseen (with renderedLive false) is a delivered answer, never a delivery failure, and costs no points. Missing browser telemetry does not prove a lost answer.
 
-A long conversation is rated in parts. When part is present, turns holds only turns part.firstTurn to part.lastTurn of a longer conversation (part number of of), and earlier repeats, as background, the sign-in context and the shortened questions and answers just before them. Rate only the turns in turns and keep their turn numbers. The agent saw the whole conversation: never treat what came before or after the part as missing, and never call a figure unsupported because it may come from an earlier turn you cannot see.
+A long conversation is rated in parts. When part is present, turns holds only turns part.firstTurn to part.lastTurn of a longer conversation (part number of of), and earlier repeats, as background and as far as it fits, the sign-in context and the shortened questions and answers just before them. Rate only the turns in turns, keep their turn numbers, and never treat what came before or after the part as missing. Check every claim against the evidence in the part, as in any conversation: that a claim could rest on something earlier is no support for it. Only when a question or an answer itself refers back to an earlier turn whose evidence is not shown, say in the problem text that this evidence was not visible to you instead of calling that one claim wrong.
 
 Attached images are not in the record: the agent saw them. When browser.attachments is above 0 and the question's text is short or refers to something not in the record ("?", "this", "the table"), the agent was answering the attachment. Judge the answer as plausible grounding in it, never as invented, and say in the problem text that the image was not visible to you when you doubt a detail.
 
@@ -107,21 +107,23 @@ SCHEMA = {
 
 def split_record(record: dict, max_chars: int) -> tuple[list[dict], list[int]]:
     """The record as parts of at most max_chars characters, split between turns, and the turns too large for any part.
-    A later part repeats what its turns build on: the last sign-in context and the previous questions and answers."""
+    A later part repeats what its turns build on: the last sign-in context and the previous questions and answers, or
+    as much of that as a large turn leaves room for."""
     size = lambda value: len(json.dumps(value, ensure_ascii=False))
     if size(record) <= max_chars:
         return [record], []
     turns, parts, too_large = record["turns"], [], []
 
-    def open_part(index: int) -> dict:
+    def open_part(index: int, background: int) -> dict:
+        """background: how many earlier turns to repeat beside the sign-in context, or -1 for no background."""
         part = {key: value for key, value in record.items() if key != "turns"}
         part["part"] = {"number": len(parts) + 1, "of": len(turns), "firstTurn": turns[index]["turn"], "lastTurn": turns[-1]["turn"]}
-        if index:
+        if index and background >= 0:
             part["earlier"] = {
                 "hostContext": next((t["hostContext"] for t in reversed(turns[:index]) if "[CONTEXT" in (t["hostContext"] or "")), None),
                 "turns": [{"turn": t["turn"], "question": bounded(t["question"], EARLIER_CHARACTERS),
                            "answer": bounded("\n\n".join(a for a in t["answers"] if a), EARLIER_CHARACTERS)}
-                          for t in turns[max(0, index - EARLIER_TURNS):index]],
+                          for t in turns[max(0, index - background):index]],
             }
         return part | {"turns": []}
 
@@ -132,9 +134,12 @@ def split_record(record: dict, max_chars: int) -> tuple[list[dict], list[int]]:
             parts.append(part)
             part = None
         if part is None:
-            part = open_part(index)
-            used = size(part)
-            if used + needed > max_chars:
+            for background in range(EARLIER_TURNS, -2, -1):
+                part = open_part(index, background)
+                used = size(part)
+                if used + needed <= max_chars:
+                    break
+            else:
                 too_large.append(turn["turn"])
                 part = None
                 continue
@@ -148,18 +153,22 @@ def split_record(record: dict, max_chars: int) -> tuple[list[dict], list[int]]:
 
 
 def part_key(row: dict) -> tuple:
-    """What one verdict covers: a whole conversation, or the turns of one part."""
+    """What one verdict covers: a whole conversation, or the turns of one part of one way to split it."""
     part = row.get("part") or {}
-    return row["conversation"], part.get("firstTurn"), part.get("lastTurn")
+    return row["conversation"], part.get("firstTurn"), part.get("lastTurn"), part.get("of")
 
 
-def combine_parts(rows: list[dict]) -> list[dict]:
-    """One row per conversation, so a long chat rated in several parts does not outweigh the others."""
+def combine_parts(rows: list[dict]) -> tuple[list[dict], int]:
+    """One row per conversation, so a long chat rated in several parts does not outweigh the others, and the number of
+    conversations left out because a part has no verdict yet: a score of some of its turns is not the conversation's."""
     grouped: dict[str, list] = {}
     for row in rows:
         grouped.setdefault(row["conversation"], []).append(row)
-    combined = []
+    combined, partly_rated = [], 0
     for parts in grouped.values():
+        if len(parts) < parts[0].get("part", {}).get("of", 1):
+            partly_rated += 1
+            continue
         if len(parts) == 1:
             combined.append(parts[0])
             continue
@@ -174,13 +183,14 @@ def combine_parts(rows: list[dict]) -> list[dict]:
             "userGoal": lowest["userGoal"], "summary": f"Lowest of {len(parts)} parts ({lowest['score']}): {lowest['summary']}",
             "problems": [problem for row in parts for problem in row["problems"]],
         })
-    return combined
+    return combined, partly_rated
 
 
 def summarize(export: Path, too_large: dict[str, list[int]] | None = None) -> dict:
     ratings_path = export / "ratings.jsonl"
     rows = [json.loads(line) for line in ratings_path.read_text(encoding="utf-8").splitlines() if line.strip()] if ratings_path.exists() else []
-    verdicts, rows = len(rows), combine_parts(rows)
+    verdicts = len(rows)
+    rows, partly_rated = combine_parts(rows)
     manifest = {}
     if (export / "manifest.jsonl").exists():
         for line in (export / "manifest.jsonl").read_text(encoding="utf-8").splitlines():
@@ -206,6 +216,7 @@ def summarize(export: Path, too_large: dict[str, list[int]] | None = None) -> di
     lowest = sorted(rows, key=lambda row: (row["score"], -row.get("turns", 0)))[:20]
     summary = {
         "rated": len(rows),
+        "partlyRated": partly_rated,
         "verdicts": verdicts,
         "conversations": len(list((export / "conversations").glob("*.json"))),
         "meanScore": round(statistics.mean(scores), 2) if scores else None,
@@ -313,6 +324,8 @@ def main():
         list(pool.map(judge, todo))
     summary = summarize(export, too_large)
     log(f"done in {time.time() - started:.0f} s; failed verdicts: {dict(failures) or 0} (rerun to retry)")
+    if summary["partlyRated"]:
+        log(f"{summary['partlyRated']} conversations have parts without a verdict and are left out of the figures until a rerun rates them")
     log("mean {meanScore} ({meanScoreWithoutLikelyProbes} without {likelyProbes} likely probes), median {medianScore}, histogram {histogram}, classifications {byClassification}".format(**summary))
     log("problem categories (conversations): " + ", ".join(f"{k} {v['conversations']}" for k, v in summary["problemCategories"].items()))
 

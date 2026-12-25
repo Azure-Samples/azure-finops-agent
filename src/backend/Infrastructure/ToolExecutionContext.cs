@@ -46,13 +46,36 @@ internal sealed class ToolExecutionContext : IDisposable
 
     // Query results a report of this turn takes its rows from; like the source reads above they end with the turn.
     private const int KeptCharacterBudget = 4 * 1024 * 1024;
-    private int _keptCharacters;
-    internal ConcurrentDictionary<string, KeptRows> KeptRows { get; } = new(StringComparer.Ordinal);
-    internal bool ReserveKeptCharacters(int characters)
+    internal const string TooLargeToKeep = "the result is too large for one report; select fewer fields or aggregate";
+    private readonly Lock _keeping = new();
+    private readonly Dictionary<string, KeptResult> _kept = new(StringComparer.Ordinal);
+
+    /// <summary>Every kept list by the name a report sheet gives as rowsFrom.</summary>
+    internal Dictionary<string, KeptRows> KeptRows
     {
-        if (Interlocked.Add(ref _keptCharacters, characters) <= KeptCharacterBudget) return true;
-        Interlocked.Add(ref _keptCharacters, -characters);
-        return false;
+        get { lock (_keeping) return _kept.Values.SelectMany(result => result.Lists).ToDictionary(StringComparer.Ordinal); }
+    }
+
+    internal KeptResult? FindKept(string name)
+    {
+        lock (_keeping) return _kept.GetValueOrDefault(name);
+    }
+
+    /// <summary>
+    /// Keeps one call's result under its name and returns null, or returns why it was not kept. A later call replaces the
+    /// result it knew (<paramref name="before"/>), but parallel calls of one model response never overwrite each other's
+    /// rows, also when the first finished (from a cache) before the next began.
+    /// </summary>
+    internal string? Keep(string name, KeptResult result, KeptResult? before)
+    {
+        lock (_keeping)
+        {
+            var current = _kept.GetValueOrDefault(name);
+            if (!ReferenceEquals(current, before) || current is { Round: { } round } && round == result.Round) return $"another call of the same response already kept its rows as {name}; repeat this read with a different keepAs";
+            if (_kept.Values.Sum(kept => kept.Characters) - (current?.Characters ?? 0) + result.Characters > KeptCharacterBudget) return TooLargeToKeep;
+            _kept[name] = result;
+            return null;
+        }
     }
 
     internal static void MarkRetry()

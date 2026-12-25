@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Management.Automation.Language;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -80,17 +81,53 @@ public sealed class ArtifactTests
     [Theory]
     [InlineData("#Requires -Modules Az.Accounts\nusing namespace System.Net\nparam([string]$Folder = '.')\n$path = (Get-Item -LiteralPath $Folder).FullName\nGet-AzVM | ForEach-Object { Write-Host \"V\u00E9rifier l\u2019envoi de $($_.Name)\" }\n")]
     [InlineData("class Finding : Synthetic.Module.Type { [string]$Name }\n")]
-    public void PowerShellScriptsThatParsePass(string content) => Assert.Null(PowerShellSyntax.Error(content));
+    [InlineData("#Requires -Modules Az.Accounts\nusing namespace System.Collections.Generic   # for List[T]\nusing namespace System.Text <# for StringBuilder #>\n\n[CmdletBinding(SupportsShouldProcess)]\nparam([string]$Name)\n$list = [List[string]]::new()\n")]
+    [InlineData("Invoke-Command -ComputerName $Name -ScriptBlock { $using:configuration }\nWrite-Host \"using module and configuration are words\"\n")]
+    public async Task PowerShellScriptsThatParsePass(string content) =>
+        Assert.Empty(await PowerShellSyntax.CheckAsync(content, TimeSpan.FromSeconds(60), default) ?? throw new InvalidOperationException("The script was not checked."));
 
-    // The parser itself opens a used module and loads DSC resources, and nested brackets make it slow, so such content is
-    // delivered unchecked: each case below is invalid and would otherwise be reported.
+    // While it only parses, PowerShell opens a used module or assembly and loads a configuration's resources. No placement
+    // may get either keyword to the parser, and a check for them at the start of a line missed all of these.
+    [Theory]
+    [InlineData("using module ./synthetic.psm1")]
+    [InlineData("using namespace System.Net; using module ./synthetic.psm1")]
+    [InlineData("<# a #> <# b #> USING `\n assembly ./synthetic.dll")]
+    [InlineData("# note\rusing module ./synthetic.psm1")]
+    [InlineData("using namespace System.Net <# note #>; using module @{ ModuleName = 'synthetic'; ModuleVersion = '1.0' }")]
+    [InlineData("Write-Host ok; configuration Synthetic { Import-DscResource -ModuleName synthetic }")]
+    [InlineData("[Synthetic()] Configuration Synthetic { Node localhost { } }")]
+    [InlineData("if ($true) { & { configuration Synthetic { Import-DscResource -ModuleName synthetic } } }")]
+    public void PowerShellNeverLoadsAnythingWhileParsing(string content)
+    {
+        var parsed = Parser.ParseInput(PowerShellSyntax.Neutralize(content), out _, out _);
+        Assert.Empty(parsed.FindAll(node => node is ConfigurationDefinitionAst or UsingStatementAst { UsingStatementKind: not UsingStatementKind.Namespace }, true));
+        Assert.Equal(content.Length, PowerShellSyntax.Neutralize(content).Length);
+    }
+
+    // Without its module or resources such a script cannot be judged: these are invalid and would otherwise be reported.
     [Theory]
     [InlineData("using module ./synthetic.psm1\nWrite-Host 'open\n")]
-    [InlineData("# note\n<# block #> using namespace System.Net\nUSING `\n assembly ./synthetic.dll\nWrite-Host 'open\n")]
-    [InlineData("Write-Host ok; configuration Synthetic { Import-DscResource -ModuleName ./synthetic }\nWrite-Host 'open\n")]
-    [InlineData(null)]
-    public void PowerShellContentThatLoadsOrStallsTheParserIsNotParsed(string? content) =>
-        Assert.Null(PowerShellSyntax.Error(content ?? string.Concat(Enumerable.Repeat("\"$(", 5_000))));
+    [InlineData("configuration Synthetic { Import-DscResource -ModuleName ./synthetic }\nWrite-Host 'open\n")]
+    [InlineData("using namespace 'System.Text'\n[CmdletBinding()]\nparam([string]$Name)\n")]
+    [InlineData("<# note #> using module ./synthetic.psm1\n[CmdletBinding()]\nparam([string]$Name)\n")]
+    [InlineData("[DscLocalConfigurationManager()] configuration Synthetic { Node localhost { } }\n")]
+    public async Task PowerShellScriptsThatNeedAModuleToParseAreDeliveredUnchecked(string content) =>
+        Assert.Null(await PowerShellSyntax.ErrorAsync(content, default));
+
+    // The parser's time grows with the square of the nesting. The check used to stop waiting while the parser ran on.
+    [Fact]
+    public async Task AScriptThatStallsTheParserIsStoppedWithItsProcess()
+    {
+        var stalling = string.Concat(Enumerable.Repeat("\"$(", 20_000));
+        var watch = Stopwatch.StartNew();
+        Assert.Null(await PowerShellSyntax.CheckAsync(stalling, TimeSpan.FromSeconds(3), default));
+        Assert.InRange(watch.Elapsed.TotalSeconds, 0, 20);
+
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PowerShellSyntax.CheckAsync(stalling, TimeSpan.FromSeconds(60), stop.Token));
+        // Both slots are free again, so a normal script is still checked.
+        Assert.Empty(await PowerShellSyntax.CheckAsync("Write-Host 'ready'\n", TimeSpan.FromSeconds(60), default) ?? throw new InvalidOperationException("The script was not checked."));
+    }
 
     [Theory]
     [InlineData("Write-Host \"Pr\u00EAt\"\n", true)]

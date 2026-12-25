@@ -25,6 +25,7 @@ html[data-theme="dark"] {color-scheme:dark;--cp-bg:#3d3b3a;--cp-bg-elevated:#343
 CHART_TYPES = ("bar", "horizontal_bar", "line", "pie")
 PALETTE = ("#0f6cbd", "#c239b3", "#13a10e", "#ca5010", "#8764b8", "#038387", "#986f0b", "#d13438", "#5c2e91", "#e3008c", "#498205", "#4f6bed")
 MAX_TEXT = 4000
+INCOMPLETE = "Incomplete source read: rows may be missing"
 
 
 def check_text_and_chart(where, sheet):
@@ -273,6 +274,8 @@ def render(request):
                 except ValueError as error:
                     raise ValueError(f"{where}: row {index}: {error}") from None
         check_text_and_chart(where, sheet)
+    # The host names the sheets whose source it could not read completely; the model's data cannot set or clear this.
+    incomplete = set(request.get("incomplete") or [])
     format_name = request["format"]
     if format_name == "csv":
         if len(sheets) != 1:
@@ -281,8 +284,10 @@ def render(request):
             raise ValueError("CSV holds one table only; choose HTML or XLSX for a sheet's text or chart")
         buffer = io.StringIO(newline="")
         writer = csv.writer(buffer)
-        writer.writerow([safe_cell(value) for value in sheets[0]["columns"]])
-        writer.writerows([[safe_cell(value) for value in row] for row in sheets[0]["rows"]])
+        # CSV has no place for a note, so an extra last column carries the warning, in its header even without rows.
+        header, cell = ([INCOMPLETE], ["incomplete"]) if incomplete else ([], [])
+        writer.writerow([safe_cell(value) for value in sheets[0]["columns"]] + header)
+        writer.writerows([[safe_cell(value) for value in row] + cell for row in sheets[0]["rows"]])
         content = buffer.getvalue().encode("utf-8-sig")
     elif format_name == "xlsx":
         from openpyxl import Workbook
@@ -305,7 +310,8 @@ def render(request):
                 worksheet.column_dimensions[column[0].column_letter].width = min(48, max(14, max(len(str(cell.value or "")) for cell in column[:100]) + 2))
             if sheet.get("chart"):
                 add_excel_chart(worksheet, sheet)
-        notes = [(worksheet.title, sheet["text"]) for worksheet, sheet in zip(workbook.worksheets, sheets) if sheet.get("text")]
+        notes = [(worksheet.title, text) for number, (worksheet, sheet) in enumerate(zip(workbook.worksheets, sheets), 1)
+                 for text in (INCOMPLETE if number in incomplete else None, sheet.get("text")) if text]
         if notes:
             worksheet = workbook.create_sheet("Notes")
             worksheet.append(["Sheet", "Notes"])
@@ -327,7 +333,8 @@ def render(request):
         for number, sheet in enumerate(sheets, 1):
             headings = "".join(f'<th scope="col">{escape(column)}</th>' for column in sheet["columns"])
             rows = "".join("<tr>" + "".join(f"<td>{escape(value)}</td>" for value in row) + "</tr>" for row in sheet["rows"])
-            text = "".join(f'<p class="text">{escape(line)}</p>' for line in (sheet.get("text") or "").splitlines() if line.strip())
+            text = f'<p class="text"><strong>{INCOMPLETE}</strong></p>' if number in incomplete else ""
+            text += "".join(f'<p class="text">{escape(line)}</p>' for line in (sheet.get("text") or "").splitlines() if line.strip())
             figure = chart_svg(sheet, number) if sheet.get("chart") else ""
             sections.append(f'<section><h2>{escape(sheet.get("name", "Data"))}</h2>{text}{figure}<p class="count">{len(sheet["rows"])} rows</p><div class="table-scroll"><table><thead><tr>{headings}</tr></thead><tbody>{rows}</tbody></table></div></section>')
         content = ('''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

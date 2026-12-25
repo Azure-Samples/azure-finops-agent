@@ -29,12 +29,14 @@ public sealed class ReportTools(long owner)
         if (format is not ("csv" or "xlsx" or "html")) return "Error: supported formats are csv, xlsx, html.";
         if (dataJson.Length > 2 * 1024 * 1024) return "Error: report data exceeds the 2 MB limit.";
         JsonElement data;
+        List<int> incomplete = [];
         try
         {
             data = JsonSerializer.Deserialize<JsonElement>(dataJson);
             if (dataJson.Contains("rowsFrom", StringComparison.Ordinal) && JsonNode.Parse(dataJson) is JsonObject report)
             {
-                if (KeptRows.Expand(report) is { } problem) return $"Error: {problem}";
+                (var problem, incomplete) = KeptRows.Expand(report);
+                if (problem is not null) return $"Error: {problem}";
                 data = JsonSerializer.SerializeToElement(report);
             }
         }
@@ -53,7 +55,7 @@ public sealed class ReportTools(long owner)
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
-            await process.StandardInput.WriteAsync(JsonSerializer.Serialize(new { format, data }).AsMemory(), timeout.Token);
+            await process.StandardInput.WriteAsync(JsonSerializer.Serialize(new { format, data, incomplete }).AsMemory(), timeout.Token);
             process.StandardInput.Close();
             await process.WaitForExitAsync(timeout.Token);
         }
@@ -74,6 +76,6 @@ public sealed class ReportTools(long owner)
         var name = TempFileHelper.SanitizeFilename(filename ?? "FinOps-Report", "FinOps-Report") + "." + format;
         var entry = ArtifactStore.Default.Register(owner, name, mime, content);
         var rows = response.RootElement.GetProperty("rows").GetInt32();
-        return $"__HTML_READY__:{entry.Id}:{entry.FileName}:{rows} rows ({format.ToUpperInvariant()})";
+        return $"__HTML_READY__:{entry.Id}:{entry.FileName}:{rows} rows ({format.ToUpperInvariant()}{(incomplete.Count > 0 ? ", incomplete source read" : "")})";
     }
 }

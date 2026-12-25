@@ -47,7 +47,7 @@ For a cleanup, remediation or other script that changes or deletes existing reso
 Templates describe resources for the user to review and deploy themselves: build them from the resource properties already read this conversation, parameterize names, locations and SKUs, mark secrets as secure parameters without default values, and state the deploy and what-if commands (az deployment group what-if / create) in your answer. An ARM template is one JSON object with $schema, contentVersion and resources.");
     }
 
-    private Task<string> GenerateScript(
+    private async Task<string> GenerateScript(
         [Description(@"The complete executable script, or the complete template. Supply the actual code, not instructions asking the tool to generate it. A script (Azure CLI or PowerShell) must include:
 - A header comment block explaining what the script does, prerequisites (only the requested CLI and the user's sign-in; no jq or other extra tools), and usage
 - For changes to existing resources: dry-run by default and local confirmation (not for a script that only creates what the user asked for), using only supported preview flags; a confirmation read inside a loop that reads its candidates from standard input reads from the terminal (read -r answer < /dev/tty)
@@ -66,18 +66,19 @@ Example header:
 A template is the complete Bicep file, or the complete ARM template JSON object (with $schema, contentVersion and resources; describe it in metadata), with no embedded credentials.")] string scriptContent,
         [Description("Filename without extension. Default: 'finops-remediation'")] string? filename = null,
         [Description("'bash' for an Azure CLI .sh script, 'powershell' for .ps1, 'bicep' for a .bicep template, 'arm' for an ARM template .json. Default: 'bash'")] string? language = null,
-        [Description("Optional brief description of what the file does (shown in the UI download button)")] string? description = null)
+        [Description("Optional brief description of what the file does (shown in the UI download button)")] string? description = null,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(scriptContent))
-            return Task.FromResult("Error: No script content provided.");
+            return "Error: No script content provided.";
 
         var lang = (language ?? "bash").Trim().ToLowerInvariant();
         if (!Languages.TryGetValue(lang, out var format))
             (lang, format) = ("bash", Languages["bash"]);
         if (lang == "arm" && ArmTemplateError(scriptContent) is { } error)
-            return Task.FromResult($"Error: {error}");
-        if (lang == "powershell" && PowerShellSyntax.Error(scriptContent) is { } syntax)
-            return Task.FromResult($"Error: {syntax}");
+            return $"Error: {error}";
+        if (lang == "powershell" && await PowerShellSyntax.ErrorAsync(scriptContent, cancellationToken) is { } syntax)
+            return $"Error: {syntax}";
 
         CleanupOldFiles();
 
@@ -88,7 +89,7 @@ A template is the complete Bicep file, or the complete ARM template JSON object 
 
         var lineCount = scriptContent.Split('\n').Length;
 
-        return Task.FromResult($"__SCRIPT_READY__:{artifact.Id}:{safeName}{format.Extension}:{lineCount}:{lang}:{desc}");
+        return $"__SCRIPT_READY__:{artifact.Id}:{safeName}{format.Extension}:{lineCount}:{lang}:{desc}";
     }
 
     // Windows PowerShell 5.1 reads a script without a byte order mark in the system's ANSI code page, which garbles accented

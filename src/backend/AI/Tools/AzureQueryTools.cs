@@ -99,6 +99,8 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             return "HTTP 405 MethodNotAllowed\nQueryAzure does not send PUT or PATCH. Propose the change with ApplyAzureChange so the user can approve it. No request was sent.";
         if ((JsonQuery.CancelledNegation(query) ?? JsonQuery.CancelledNegation(combine)) is { } cancelled)
             return $"HTTP 400 BadRequest\n{cancelled} No request was sent.";
+        if (RowKeeper.Problem(keepAs, !string.IsNullOrWhiteSpace(query) || !string.IsNullOrWhiteSpace(combine)) is { } unusable)
+            return $"HTTP 400 BadRequest\n{unusable} No request was sent.";
         if (urls.Length > 1 || !string.IsNullOrWhiteSpace(combine))
         {
             var verb = string.IsNullOrWhiteSpace(method) ? "GET" : method.Trim().ToUpperInvariant();
@@ -117,12 +119,12 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
                 using var activity = HttpHelper.Telemetry.StartActivity("QueryAzure");
                 return await SendAsync(target, verb, text, activity, token);
             }, cancellationToken, combine, rows);
-            return rows?.Store(results) ?? results;
+            return rows?.Finish(results) ?? results;
         }
         using var activity = HttpHelper.Telemetry.StartActivity("QueryAzure");
         var keeper = RowKeeper.For(keepAs, 1);
         var result = Crop(await SendAsync(urls[0], method, ModelJson.Text(body), activity, cancellationToken), query, null, cancellationToken, keeper);
-        return keeper?.Store(result) ?? result;
+        return keeper?.Finish(result) ?? result;
     }
 
     private async Task<string> ApplyAzureChange(
@@ -268,21 +270,20 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         if (!string.IsNullOrWhiteSpace(combine)) return await CombineAsync(urls, combine.Trim(), send, cancellationToken, rows);
         var schemas = new ConcurrentDictionary<Type, int>();
         using var gate = new SemaphoreSlim(UrlConcurrency);
-        var outputs = await Task.WhenAll(urls.Select(async (url, index) =>
+        var texts = await Task.WhenAll(urls.Select(async (url, index) =>
         {
             await gate.WaitAsync(cancellationToken);
-            try
-            {
-                var text = Crop(await send(url, cancellationToken), query, (schemas, index + 1), cancellationToken, rows, index);
-                var evidence = EvidenceInspector.Inspect(text);
-                return (Text: text, evidence.Success, evidence.Partial, evidence.Fresh);
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                return (Text: "Error: " + exception.Message, Success: false, Partial: false, Fresh: false);
-            }
+            try { return Crop(await send(url, cancellationToken), query, (schemas, index + 1), cancellationToken, rows, index); }
+            catch (Exception exception) when (exception is not OperationCanceledException) { return "Error: " + exception.Message; }
             finally { gate.Release(); }
         }));
+        rows?.Keep();
+        var outputs = texts.Select(text =>
+        {
+            var shown = rows?.Shown(text) ?? text;
+            var evidence = EvidenceInspector.Inspect(shown);
+            return (Text: shown, evidence.Success, evidence.Partial, evidence.Fresh);
+        }).ToArray();
         var failed = outputs.Count(output => !output.Success);
         var partial = outputs.Count(output => output.Success && output.Partial);
         var absent = outputs.Count(output => !output.Success && IsAbsent(output.Text));
@@ -298,7 +299,9 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         {
             var output = outputs[index].Text;
             if (result.Length + output.Length > FanOutCharacters)
-                output = output.Split('\n')[0] + "\nOutput omitted to keep the combined result small; repeat this url alone or with a narrower query.";
+                output = output.Split('\n')[0] + (rows?.Holds(index) == true
+                    ? "\nNot shown, to keep the combined result small; its rows are kept for the report."
+                    : "\nOutput omitted to keep the combined result small; repeat this url alone or with a narrower query.");
             result.Append('[').Append(index + 1).Append("] ").Append(urls[index]).Append('\n').Append(output).Append("\n\n");
         }
         return result.ToString().TrimEnd();
