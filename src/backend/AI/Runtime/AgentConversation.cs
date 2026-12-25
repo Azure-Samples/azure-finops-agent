@@ -307,7 +307,8 @@ public sealed class AgentConversation : IAsyncDisposable
         foreach (var name in attachments ?? [])
             lines.Add($"- {name}, an image the user attached (no longer visible to you: ask the user to attach it again if you need it)");
         if (lines.Count == 0) return null;
-        var text = "Files from earlier turns (the user can still download generated files for 24 hours; you cannot open them):\n" + string.Join('\n', lines.TakeLast(20));
+        var text = "Files from earlier turns (the user can still download generated files for 24 hours; you cannot open them). " +
+            "To reopen one, direct the user to Files in this chat, not a regenerated substitute:\n" + string.Join('\n', lines.TakeLast(20));
         if (latest is { } last)
             text += $"\nCode of the latest script, {last.Name}:\n```{last.Language}\n" +
                     (last.Code.Length > RecapScriptCharacters ? last.Code[..RecapScriptCharacters] + "\n…[truncated]" : last.Code) + "\n```";

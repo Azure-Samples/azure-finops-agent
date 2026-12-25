@@ -289,7 +289,9 @@ public sealed class EvaluationGateTests
             new("QueryAzure", true, "{}", null, corrected, 300, 301),
             new("QueryAzure", true, "{}", null, corrected.Replace("ActualCost", "AmortizedCost"), 400, 401),
             new("QueryAzure", true, "{}", null, """{"query":"2+2"}""", 500, 501),
-            new("QueryAzure", true, "{}", null, """{"url":"https://prices.azure.com/api/retail/prices?$filter=private"}""", 600, 601)
+            new("QueryAzure", true, "{}", null, """{"url":"https://prices.azure.com/api/retail/prices?$filter=private"}""", 600, 601),
+            new("QueryAzure", true, """{"_finops":{"cacheStatus":"cached"}}""", null,
+                """{"batchRef":"private","combine":"responses.Count()"}""", 700, 701)
         ]);
         Assert.Equal(new QueryTrace("cost", null, "projection_failed"), traces[1]);
         Assert.Equal(new QueryTrace("cost", "reprojected", "cached"), traces[0]);
@@ -297,6 +299,7 @@ public sealed class EvaluationGateTests
         Assert.Null(traces[3]!.Repeat);
         Assert.Equal("calculation", traces[4]!.Source);
         Assert.Equal("RetailPrices", traces[5]!.Source);
+        Assert.Equal(new QueryTrace("cost", "reprojected", "cached"), traces[6]);
         var json = JsonSerializer.Serialize(traces);
         Assert.Contains("\"source\":\"cost\"", json);
         Assert.DoesNotContain("private", json);

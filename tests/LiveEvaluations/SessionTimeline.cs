@@ -29,6 +29,9 @@ public sealed record QueryTrace(
             if (urls.Length == 0)
             {
                 if (query.Length > 0 && combine.Length == 0) traces[i] = new("calculation", null, null);
+                else if (combine.Length > 0 && Field("batchRef").Length > 0)
+                    traces[i] = new("cost", "reprojected", tool.Result.StartsWith("Error: the combine query failed:", StringComparison.Ordinal)
+                        ? "projection_failed" : tool.Result.Contains("\"cacheStatus\":\"cached\"", StringComparison.Ordinal) ? "cached" : null);
                 continue;
             }
             if (urls.Length > AzureQueryTools.MaxUrls) continue;

@@ -1,16 +1,18 @@
 <template>
-  <div :class="script ? 'script-inline-block' : 'html-deck-card'">
+  <div :id="`artifact-${file.fileId}`" tabindex="-1" :class="script ? 'script-inline-block' : 'html-deck-card'">
     <div class="file-row">
       <AppIcon :name="script ? 'code' : 'download'" size="20" />
       <div class="file-body">
         <div :class="script ? 'script-filename' : 'html-deck-card-title'">{{ file.fileName }}</div>
         <div v-if="script" class="script-meta">{{ file.lineCount }} lines · {{ language }}</div>
         <div v-else class="html-deck-card-meta">
+          <strong v-if="file.replacesFileId && !superseded">Corrected version · </strong>
           {{ /^\d+$/.test(file.slideCount) ? `${file.slideCount} slides` : file.slideCount }}
           <span v-if="file.createdAt"> · {{ file.createdAt }}</span>
         </div>
       </div>
-      <span v-if="expired" class="artifact-expired">Expired — ask to regenerate</span>
+      <span v-if="superseded" class="artifact-expired">Superseded — use the corrected version</span>
+      <span v-else-if="expired" class="artifact-expired">Expired — ask to regenerate</span>
       <div v-else class="file-actions">
         <button
           v-if="script && file.content"
@@ -40,7 +42,7 @@
       </div>
     </div>
     <p v-if="file.description">{{ file.description }}</p>
-    <details v-if="script && !expired && file.content">
+    <details v-if="script && !expired && !superseded && file.content">
       <summary>View script</summary>
       <pre class="script-code"><code>{{ file.content }}</code></pre>
     </details>
@@ -54,6 +56,7 @@ import AppIcon from "./AppIcon.vue";
 
 const props = defineProps({
   file: { type: Object, required: true },
+  superseded: Boolean,
   now: { type: Number, required: true },
 });
 defineEmits(["preview", "download"]);
@@ -99,6 +102,7 @@ onBeforeUnmount(() => clearTimeout(timer));
   gap: 8px;
 }
 .file-body { flex: 1 1 160px; min-width: 0; font-weight: 500; }
+.html-deck-card:focus, .script-inline-block:focus { outline: 2px solid var(--accent); }
 .html-deck-card-meta, .script-meta, .artifact-expired, p {
   font-size: var(--text-caption-size);
   line-height: var(--text-caption-line);

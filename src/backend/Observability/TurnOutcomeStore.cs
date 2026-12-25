@@ -27,7 +27,9 @@ internal sealed class TurnOutcomeStore
     internal void Complete(TurnExecution turn)
     {
         var evidence = turn.ToolEvidence.ToArray();
-        var status = turn.CancellationReason ?? (!turn.HasUserOutput ? "empty" : turn.ToolsFailed > 0 || evidence.Any(item => !item.Success || !item.Fresh || item.Partial) ? "partial" : "completed");
+        var unfinished = turn.RequestedLevel is not null && !turn.LevelReported;
+        var status = turn.CancellationReason ?? (!turn.HasUserOutput ? "empty"
+            : unfinished || turn.ToolsFailed > 0 || evidence.Any(item => !item.Success || !item.Fresh || item.Partial) ? "partial" : "completed");
         var now = DateTimeOffset.UtcNow;
         Save(new(turn.RequestId, turn.UserId, turn.SessionId, status, turn.JobOutcome?.Status ?? "not_evaluated",
             turn.StartedAt, now, (long)(now - turn.StartedAt).TotalMilliseconds, turn.AnswerCharacters,

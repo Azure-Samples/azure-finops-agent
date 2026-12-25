@@ -21,9 +21,13 @@ Read the repository instructions and the prior findings in `docs/agent-reliabili
 python .github/skills/evaluate-sessions/scripts/export_sessions.py --out <session workspace>/sessions
 ```
 
-One JSON record per conversation of the last 30 days (`--days`, `--latest N`), with, per turn: the user's own words and the context the host injected, each tool call with its arguments, success, duration, error and a result excerpt, the answers and visible outputs, approval prompts, errors, the turn status, agent timing and tokens, whether the browser rendered the answer live, and the user's 👍/👎. The script reads the turn records as one zip, the transcripts through Kudu and the telemetry with four Log Analytics queries; all reads are GET-only or queries.
+One JSON record per conversation of the last 30 days (`--days`, `--latest N`), with, per turn: the user's own words and the context the host injected, each tool call with its arguments, success, duration, error and a result excerpt, the answers and visible outputs, approval prompts, errors, the turn status, agent timing and tokens, whether the browser rendered the answer live, and the user's 👍/👎. The script reads the turn records as one zip, the transcripts through Kudu and telemetry through read-only Log Analytics queries.
 
 Use `coverage.state` rather than the SDK success flag for tool results. `partialToolCalls` is distinct from `failedToolCalls`. New browser events link the stream to the server request through `chat.stream.bound`; older turns use the timestamp fallback. A recovered or unseen reply is not evidence of a failed turn.
+
+`unseen` means the tab was hidden when the stream ended. A saved, committed and renderable answer was available, not necessarily read. Check `answerSaved`, `committedToView`, `renderable`, actual outputs and errors before counting a delivery failure. A `rowsRef` sheet gets its rows from the matching query result; `batchRef` repeats a calculation, not an HTTP request.
+
+`summary.json` includes `consentEventCounts` by access tier and entry point. These are aggregate click, return, usable-return, review and resend-start counts after browser/country exclusions, not unique users or a conversion rate for the scored chats. A return can have no session or a different owner. Never join across that boundary.
 
 It leaves out, and counts in `summary.json`:
 

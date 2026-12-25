@@ -76,19 +76,22 @@ const aiPricingPrompts = [
   },
 ];
 
-// Infrastructure retail-pricing prompts — work without an Azure login. Pricing
-// the user's own configuration was the most common typed request in the
-// November 2026 audit (6 of 37 people over 14 days, often "like the pricing
-// calculator") and no card offered it, so it leads here: the card asks for
-// every input in one message and prices them all in the next reply. The next
-// three are curated live-evaluation cases identified by their text
-// (CURATED_CASE_IDS); "Which storage tier is cheapest?" left the page (one
-// click in that audit) and stays an evaluation-only case.
+export const setupDefaults =
+  "Unless specified: one of each, Linux for VMs, license included, USD, pay-as-you-go and 730 hours per month. Show unquantified usage as unit rates outside the total.";
+
+export const setupExample =
+  "Two D4s v5 VMs in East US, each with a 128 GiB Premium SSD.";
+
+export function priceSetupRequest(details) {
+  return `Price this Azure setup using the Azure Retail Prices API: ${details}\n${setupDefaults} Ask only for missing price-changing details. Show each service, configuration and monthly price.`;
+}
+
+// The setup card collects the configuration locally. The next three questions are curated evaluation cases.
 const infrastructurePricingPrompts = [
   {
     label: "Price my own setup",
-    prompt:
-      "Price my own Azure setup like the Azure pricing calculator. Before looking up any price, ask me in one short message for everything you need: each service with its size or tier and quantity, the region, the operating system or license, storage, the currency, and the pricing term (pay-as-you-go, a 1-year or 3-year reservation, or a savings plan), and say which default you will use for anything I leave out. Then price every line from the Azure Retail Prices API and show one table: service, configuration, monthly price.",
+    setup: true,
+    prompt: `Price my own Azure setup like the Azure pricing calculator. Before looking up any price, ask in one message for each service, size or tier, region and any required storage capacity. Do not guess those. I can override quantity, OS, license, currency, hours and pricing term. ${setupDefaults} Then price every line from the Azure Retail Prices API.`,
   },
   {
     label: "What will my 3-tier app cost?",

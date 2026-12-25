@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { maturityCategories, pricingSections } from '../../src/frontend/src/data/sidebarCategories.js';
+import { maturityCategories, pricingSections, priceSetupRequest } from '../../src/frontend/src/data/sidebarCategories.js';
 
 const modelVersion =
   /\bgpt[- ]?\d|\b\d+(\.\d+)?-(sol|luna|astra|terra)\b|\b4o\b|\bgrok[- ]\d|\bdeepseek[- ]v?\d|\bllama[- ]\d|\bmistral[- ]\w+[- ]\d|\b(sol|luna|astra|terra)\b/i;
@@ -50,13 +50,15 @@ test('the best-value card asks for the measure its pick is ranked by', () => {
   assert.match(card.prompt, /name the best-value pick and the measure it is ranked by\.$/);
 });
 
-// Pricing the user's own configuration was the most common typed request in the November 2026 audit and no card offered
-// it; the card gathers every input in one message so the next reply is the priced table.
-test('the own-setup card asks for every input in one message before it looks up any price', () => {
+test('pricing distinguishes required inputs from overridable assumptions and preserves the supplied specs', () => {
   const card = pricingSections.flatMap((section) => section.prompts)
     .find(({ label }) => label === 'Price my own setup');
-  assert.match(card.prompt, /^Price my own Azure setup like the Azure pricing calculator\. Before looking up any price, ask me in one short message for everything you need/);
-  assert.match(card.prompt, /say which default you will use for anything I leave out/);
+  assert.match(card.prompt, /Before looking up any price.*service, size or tier, region/);
+  const details = '3 Windows VMs in West Europe, 12 hours per day, EUR';
+  const question = priceSetupRequest(details);
+  assert.ok(question.includes(details));
+  assert.match(question, /Unless specified:.*pay-as-you-go/);
+  assert.match(question, /unit rates outside the total/);
 });
 
 // Signed in, the third section serves the user's own estate: its title says so, and its savings card sends the Crawl

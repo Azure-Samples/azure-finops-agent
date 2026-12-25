@@ -1,12 +1,42 @@
 using System.Text.Json;
 using AzureFinOps.Dashboard.AI;
 using AzureFinOps.Dashboard.AI.Runtime;
+using AzureFinOps.Dashboard.AI.Tools;
 using AzureFinOps.Dashboard.Observability;
 
 namespace Dashboard.Tests;
 
 public sealed class TurnOutcomeTests
 {
+    [Theory]
+    [InlineData("Score my Walk-level FinOps maturity.", null, "partial")]
+    [InlineData("Where can I save? Score my Crawl maturity.", "walk", "partial")]
+    [InlineData("Score my Walk-level FinOps maturity.", "incomplete", "partial")]
+    [InlineData("Score my Walk-level FinOps maturity.", "walk", "completed")]
+    [InlineData("Give me an HTML FinOps assessment report.", null, "completed")]
+    public async Task ExplicitLevelRequestsNeedTheMatchingReturnedCard(string prompt, string? returned, string expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "finops-score-" + Guid.NewGuid().ToString("N"));
+        var store = new TurnOutcomeStore(root);
+        Assert.True(TurnExecution.TryBegin(Guid.NewGuid().ToString(), 101, null, out var turn));
+        try
+        {
+            turn.RequestedLevel = ScoreTools.RequestedLevel(prompt);
+            turn.RecordAnswer("A summary alone is not a score.");
+            if (returned is not null)
+            {
+                string[] dimensions = ["commitments", "rightsizing", "devtest", "tagpolicy", "ahub", "storageopt"];
+                var scores = JsonSerializer.Serialize(dimensions.Take(returned == "incomplete" ? 5 : 6)
+                    .Select(id => new { id, label = id, detail = "Read denied", status = "unknown", evidenceCoverage = "none" }));
+                turn.RecordToolStart(new("score", "ReportMaturityScore", "{}"));
+                turn.RecordToolResult(new("score", true, $"__MATURITY_SCORE__:walk:{scores}", null));
+            }
+            store.Complete(turn);
+            Assert.Equal(expected, Assert.Single(store.ForSession(101, turn.SessionId)).Status);
+        }
+        finally { turn.ConfirmTerminal(); await turn.FinishAsync(); Directory.Delete(root, true); }
+    }
+
     [Fact]
     public void StartupRecoversInterruptedTurnsAndExpiresOldOutcomes()
     {

@@ -56,7 +56,8 @@ internal static partial class EvidenceInspector
     private static bool IncompletePage(JsonElement element)
     {
         if (element.TryGetProperty("properties", out var table) && table.ValueKind == JsonValueKind.Object
-            && table.TryGetProperty("rows", out var records) && records.ValueKind == JsonValueKind.Array
+            && (table.TryGetProperty("rows", out var records) || table.TryGetProperty("pricesheets", out records))
+            && records.ValueKind == JsonValueKind.Array
             && table.TryGetProperty("nextLink", out var next) && next.ValueKind == JsonValueKind.String
             && !string.IsNullOrWhiteSpace(next.GetString())) return true;
         if (element.TryGetProperty("$skipToken", out var token) && token.ValueKind == JsonValueKind.String

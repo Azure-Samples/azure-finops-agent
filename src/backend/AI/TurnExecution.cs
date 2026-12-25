@@ -55,6 +55,9 @@ internal sealed class TurnExecution
     internal void BlockCostQueries() => Interlocked.Exchange(ref _costQueriesBlocked, 1);
     internal DateTimeOffset? NextEligibleCostQueryUtc { get; set; }
     internal bool IsScheduled { get; set; }
+    internal string? RequestedLevel { get; set; }
+    internal bool LevelReported { get; private set; }
+    internal Func<string, int, int, int, Task>? ReportCostProgress { get; set; }
     internal JobRunOutcome? JobOutcome { get; set; }
     internal ConcurrentQueue<ToolEvidenceEntry> ToolEvidence { get; } = new();
     internal sealed record ToolEvidenceEntry(string Name, bool Success, bool Fresh, bool Partial, DateTimeOffset ObservedUtc, string? ScopeKey = null);
@@ -113,6 +116,8 @@ internal sealed class TurnExecution
                 CostQueryCoordinator.RequestKey("", name, "", call?.Arguments ?? "")));
         else if (name == "unknown" && !success) ToolEvidence.Enqueue(new(name, false, false, false, DateTimeOffset.UtcNow));
         if (success && name is "RenderChart" or "RenderAdvancedChart" or "ReportMaturityScore") RecordVisibleOutput();
+        if (success && name == "ReportMaturityScore" && RequestedLevel is not null && ScoreTools.IsLevelResult(RequestedLevel, text))
+            LevelReported = true;
         if ((text.StartsWith("__HTML_READY__:", StringComparison.Ordinal) || text.StartsWith("__SCRIPT_READY__:", StringComparison.Ordinal))
             && text.Split(':').ElementAtOrDefault(1) is { Length: > 0 } identifier && ArtifactStore.Default.Find(identifier, UserId) is not null)
             ArtifactIds.Enqueue(identifier);

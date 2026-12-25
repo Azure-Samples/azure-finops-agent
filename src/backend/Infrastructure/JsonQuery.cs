@@ -936,8 +936,8 @@ internal static partial class JsonQuery
         if (item["$skipToken"] is JsonValue token && !metadata.ContainsKey("$skipToken")
             && token.TryGetValue<string>(out var continuation) && !string.IsNullOrWhiteSpace(continuation))
             metadata["partial"] = true;
-        // The Cost Management query POST puts its continuation beside the rows, not at the root.
-        if (item["properties"] is JsonObject table && table["rows"] is JsonArray
+        // Cost queries and Consumption price sheets put the continuation beside their rows, not at the root.
+        if (item["properties"] is JsonObject table && (table["rows"] is JsonArray || table["pricesheets"] is JsonArray)
             && table["nextLink"] is JsonValue next && next.TryGetValue<string>(out var link) && !string.IsNullOrWhiteSpace(link))
         {
             metadata["partial"] = true;

@@ -1581,9 +1581,17 @@
                     class="message-text"
                     v-html="renderContent(msg.content)"
                   ></div>
-                  <p v-if="msg.unfinishedScore" class="assessment-incomplete">
+                  <div v-if="msg.unfinishedScore" class="assessment-incomplete">
                     {{ msg.unfinishedScore }} assessment unfinished. No new score was returned.
-                  </p>
+                    {{ assessmentGaps(msg.toolCalls) }}
+                    <button
+                      v-if="i === lastAnswerIndex && !currentJob"
+                      type="button"
+                      class="answer-action"
+                      :disabled="streaming || clearing || !!input.trim()"
+                      @click="editSavedQuestion(i, true)"
+                    >Review and continue</button>
+                  </div>
                   <div v-if="msg.followUp" class="follow-up-buttons">
                     <button
                       v-for="(a, ai) in msg.followUp.actions &&
@@ -1695,6 +1703,7 @@
                     v-for="file in msg.artifacts"
                     :key="file.fileId"
                     :file="file"
+                    :superseded="isSuperseded(file, msg.artifacts)"
                     :now="nowTick"
                     @preview="openDeckPreview"
                     @download="trackFileAction('download')"
@@ -1738,6 +1747,9 @@
               class="message-row message-row--system"
             >
               <div class="system-notice consent-actions">
+                <span v-if="activeConsentActions.some(a => consentActionKey(a.href) === 'base')">
+                  Sign-in starts a separate chat. Copy your question first, or attach a cost or usage export here instead.
+                </span>
                 <a
                   v-for="action in activeConsentActions"
                   :key="action.href"
@@ -1843,6 +1855,7 @@
                     v-for="file in streamArtifacts"
                     :key="file.fileId"
                     :file="file"
+                    :superseded="isSuperseded(file, streamArtifacts)"
                     :now="nowTick"
                     @preview="openDeckPreview"
                     @download="trackFileAction('download')"
@@ -1852,6 +1865,7 @@
                   v-if="showStreamActivity"
                   class="stream-activity"
                   :label="streamActivityLabel"
+                  :detail="billingProgress"
                   :elapsed="liveTurnElapsed"
                   :paused="documentIsHidden"
                 />
@@ -1897,6 +1911,7 @@
             <p v-else-if="tenantError">
               Sign-in did not finish. Check your account and tenant, then try Connect Azure in the navigation menu.
             </p>
+            <p v-else-if="consentReturn?.tier === 'base'">Azure is connected. Enter your question here. Nothing from your signed-out chat was transferred.</p>
             <p v-else-if="consentReturn">Access is ready. Nothing was sent automatically.</p>
             <p v-if="accessCard && !copilotCostEnabled">
               This question needs read access to Microsoft 365 Copilot usage and policies. Your administrator may need to approve.
@@ -1948,6 +1963,31 @@
 
         <!-- Input bar -->
         <div class="input-area">
+          <details v-if="chatFiles.length" :key="currentSessionId" ref="fileIndex" class="file-index">
+            <summary>Files in this chat ({{ chatFiles.length }})</summary>
+            <button
+              v-for="file in chatFiles"
+              :key="file.fileId"
+              type="button"
+              class="answer-action"
+              @click="showOriginalFile(file)"
+            >
+              {{ file.fileName }}
+              <span v-if="file.expired || Date.parse(file.expiresUtc) <= nowTick"> · Expired</span>
+              <span v-else-if="file.replacesFileId"> · Corrected version</span>
+            </button>
+          </details>
+          <div v-if="pricingSetupOpen && !currentJob" class="pricing-intake" @keydown.esc="pricingSetupOpen = false">
+            <div id="pricing-input-help">
+              <strong>Price my own setup</strong>
+              <p>Enter each service, size or tier, region and storage capacity if needed. Override any default below.</p>
+              <p>{{ setupDefaults }}</p>
+            </div>
+            <div class="access-actions">
+              <button type="button" class="follow-up-btn" :disabled="!!input.trim()" @click="useSetupExample">Use editable example</button>
+              <button type="button" class="answer-action" @click="pricingSetupOpen = false">Cancel pricing</button>
+            </div>
+          </div>
           <!-- Job conversation: a RUN LOG, not a chat. Free typing would muddle
                the run history, silently steer future runs, and race the
                scheduler on short cadences — so the composer is replaced by
@@ -2047,11 +2087,13 @@
               ref="inputEl"
               v-model="input"
               rows="1"
-              @keydown.enter.exact.prevent="send"
+              @keydown.enter.exact.prevent="send(pricingSetupOpen)"
+              @keydown.esc="pricingSetupOpen = false"
+              :aria-describedby="pricingSetupOpen ? 'pricing-input-help' : undefined"
               @input="autoGrowInput"
               @paste="onPaste"
               :placeholder="
-                azureConnected
+                pricingSetupOpen ? 'Service, size or tier, and region' : azureConnected
                   ? 'Ask about your Azure, AI and Copilot costs'
                   : 'Ask a FinOps or Azure pricing question'
               "
@@ -2112,7 +2154,7 @@
                   :disabled="!input.trim() || hasPendingUploads"
                   aria-label="Send message"
                   title="Send message"
-                  @click="send"
+                  @click="send(pricingSetupOpen)"
                 >
                   <AppIcon name="arrowUpward" size="18" />
                 </button>
@@ -2668,6 +2710,9 @@ import {
   allCostsSection,
   maturityCategories,
   pricingSections,
+  priceSetupRequest,
+  setupDefaults,
+  setupExample,
 } from "../data/sidebarCategories.js";
 hljs.registerLanguage("json", hljsJson);
 
@@ -2695,6 +2740,23 @@ const emit = defineEmits(["logout", "login"]);
 
 const messages = ref([]);
 const input = ref("");
+const pricingSetupOpen = ref(false);
+const fileIndex = ref(null);
+function isSuperseded(file, files) {
+  return files.some((other) => other.replacesFileId === file.fileId);
+}
+const chatFiles = computed(() => messages.value.flatMap((message) =>
+  (message.artifacts || []).filter((file) => !isSuperseded(file, message.artifacts)),
+).reverse());
+async function showOriginalFile(file) {
+  if (fileIndex.value) fileIndex.value.open = false;
+  stickToBottom.value = false;
+  await nextTick();
+  const card = document.getElementById(`artifact-${file.fileId}`);
+  if (!card || !messagesEl.value?.contains(card)) return;
+  card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: "center", behavior: "instant" });
+}
 // Sessions that currently have an in-flight stream — drives the small pulsing
 // dot on each row in the Conversations sidebar so the user can tell at a
 // glance which conversation is still working. Sentinel "__pending__" is used
@@ -5276,8 +5338,8 @@ function trackConnectClick(url, source, card = null) {
     : target.searchParams.get("tier") || "base";
   // No draft, prompt, attachment or approval crosses a sign-in. A saved question must be reloaded by its owner.
   sessionStorage.setItem(consentStorageKey, JSON.stringify({
-    tier, source, card, owner: props.user?.id, session: currentSessionId.value,
-    turn: lastUserIndex.value, at: Date.now(),
+    tier, source, at: Date.now(),
+    ...(tier === "base" ? {} : { card, owner: props.user?.id, session: currentSessionId.value, turn: lastUserIndex.value }),
   }));
   window.__trackAppInsightsEvent?.("chat.connect.click", {
     tier,
@@ -5287,6 +5349,7 @@ function trackConnectClick(url, source, card = null) {
 }
 
 function dismissAccess() {
+  pricingSetupOpen.value = false;
   accessCard.value = null;
   consentReturn.value = null;
   tenantError.value = false;
@@ -5306,12 +5369,16 @@ function finishConsent(provider) {
     if (provider === "github") gitHubError.value = true;
     else tenantError.value = true;
   }
-  if (!owner || owner !== props.user?.id || tier === "base") return;
+  if (tier === "base") {
+    if (granted && source === "chat") consentReturn.value = { tier, source };
+    return;
+  }
+  if (!owner || owner !== props.user?.id) return;
   if (source === "starter" && azureConnected.value)
     accessCard.value = navigationPromptGroups.value.flatMap((g) => g.prompts)
       .find((q) => q.requiresCopilotCost && q.label === card) || null;
   if (granted && (source === "chat" || accessCard.value))
-    consentReturn.value = { tier, session, turn };
+    consentReturn.value = { tier, source, session, turn };
 }
 
 const resumableQuestion = computed(() => {
@@ -5325,8 +5392,9 @@ const resumableQuestion = computed(() => {
 function reviewAfterConsent() {
   if (!resumableQuestion.value || input.value.trim()) return;
   input.value = resumableQuestion.value;
-  reviewedConsent = { tier: consentReturn.value.tier, session: currentSessionId.value, question: input.value };
-  window.__trackAppInsightsEvent?.("chat.connect.review", { tier: consentReturn.value.tier });
+  const { tier, source } = consentReturn.value;
+  reviewedConsent = { tier, source, session: currentSessionId.value, question: input.value };
+  window.__trackAppInsightsEvent?.("chat.connect.review", { tier, source });
   dismissAccess();
   nextTick(() => inputEl.value?.focus());
 }
@@ -6042,6 +6110,12 @@ function resetStreamActivity() {
 const runningStreamTools = computed(() =>
   streamToolCalls.value.filter((tc) => !tc.done),
 );
+const billingProgress = computed(() => {
+  const batch = runningStreamTools.value.find((tc) => tc.costProgress)?.costProgress;
+  if (!batch) return "";
+  return `Billing scopes checked: ${batch.checkedScopes} of ${batch.total}` +
+    (batch.unavailable ? ` · ${batch.unavailable} with gaps` : "");
+});
 
 // The activity row under the live answer: shown until text arrives, and again
 // whenever the model goes back to tools or thinking. A cooldown has its own
@@ -6094,6 +6168,7 @@ function activityPhrase(tc) {
   }
   switch (tc?.tool) {
     case "QueryAzure": {
+      if (args?.batchRef) return "Recalculating across the original billing scopes";
       const urls = String(args?.url || "")
         .split(/\r?\n/)
         .map((line) => line.trim())
@@ -6349,7 +6424,7 @@ function toolNameLabel(tc) {
       args = null;
     }
   }
-  if (tool === "QueryAzure") return _query_label(args);
+  if (tool === "QueryAzure") return args?.batchRef ? "Cost · Recalculate" : _query_label(args);
   if (tool === "web_search") {
     const query = Array.isArray(args?.queries) ? args.queries[0] : "";
     return query ? `Web search · ${query}` : "Web search";
@@ -6410,8 +6485,14 @@ function toolNameLabel(tc) {
 // section's five questions; signed in, the navigation lists every prompt.
 const SCORE_KEYS = ["crawl", "walk", "run"];
 function requestedScoreLevel(question) {
-  return /\bscore my (crawl|walk|run|playbook)(?:-level)? (?:finops )?maturity\b/i
-    .exec(question || "")?.[1].toLowerCase();
+  return /(?:^|[.?!]\s+)score my (crawl|walk|run|playbook)(?:-level)? (?:finops )?maturity\b/i
+    .exec((question || "").trim())?.[1].toLowerCase();
+}
+function assessmentGaps(calls) {
+  const gaps = new Set((calls || []).filter((tc) => tc.done &&
+    ["failed", "partial", "access_required", "throttled"].includes(tc.coverage?.state))
+    .map((tc) => coverageLabel(tc.coverage)));
+  return gaps.size ? `Evidence to review: ${[...gaps].join(" · ")}.` : "";
 }
 
 const scoreCategories = computed(() =>
@@ -6787,12 +6868,30 @@ function needsCopilotAccess(question) {
   return question?.requiresCopilotCost && !copilotCostEnabled.value;
 }
 
-function choosePrompt(question) {
+async function choosePrompt(question) {
+  if (question.setup) {
+    if (streaming.value || clearing.value || !props.user) return;
+    if (currentJob.value && !(await newSession())) return;
+    dismissAccess();
+    mobileSidebarOpen.value = false;
+    pricingSetupOpen.value = true;
+    await nextTick();
+    inputEl.value?.focus();
+    return;
+  }
   if (!needsCopilotAccess(question)) return sendQuestion(question.prompt);
   dismissAccess();
   mobileSidebarOpen.value = false;
   accessCard.value = question;
   nextTick(() => document.querySelector(".access-actions a")?.focus({ preventScroll: true }));
+}
+
+async function useSetupExample() {
+  if (input.value.trim()) return;
+  input.value = setupExample;
+  await nextTick();
+  autoGrowInput();
+  inputEl.value?.focus();
 }
 
 async function sendQuestion(q) {
@@ -8279,7 +8378,7 @@ async function sendPrompt(text) {
   send();
 }
 
-async function editSavedQuestion(messageIndex) {
+async function editSavedQuestion(messageIndex, continueAssessment = false) {
   if (
     streaming.value ||
     clearing.value ||
@@ -8291,7 +8390,10 @@ async function editSavedQuestion(messageIndex) {
     .slice(0, messageIndex)
     .findLast((message) => message.role === "user");
   if (!question) return;
-  input.value = question.content;
+  pricingSetupOpen.value = false;
+  input.value = question.content + (continueAssessment
+    ? "\nKeep the original scope and exclusions. Finish the remaining readable checks, name any gaps and submit the level card only when all required checks have been attempted."
+    : "");
   await nextTick();
   autoGrowInput();
   inputEl.value?.focus();
@@ -8321,7 +8423,7 @@ function requestScript() {
   send();
 }
 
-async function send() {
+async function send(priceSetup = false) {
   const approval = pendingApproval;
   pendingApproval = null;
   if (!props.user || clearing.value) return;
@@ -8338,8 +8440,9 @@ async function send() {
     }
   }
   if (!props.user || clearing.value) return;
-  const prompt = input.value.trim();
-  if (!prompt) return;
+  const text = input.value.trim();
+  if (!text) return;
+  const prompt = priceSetup === true && pricingSetupOpen.value ? priceSetupRequest(text) : text;
   // Per-session gate: only block sending another prompt to the SAME session
   // while it is already streaming. Other sessions can keep running in the
   // background.
@@ -8347,6 +8450,7 @@ async function send() {
   if (runningSessions.has(startSessionId || "__pending__")) return;
   const resumedTier = reviewedConsent?.session === startSessionId && reviewedConsent?.question === prompt
     ? reviewedConsent.tier : "";
+  const resumedSource = resumedTier ? reviewedConsent.source : "";
   reviewedConsent = null;
   dismissAccess();
   answerReady.value = false;
@@ -8517,6 +8621,7 @@ async function send() {
     sessionId: currentSessionId.value || "__pending__",
     streamId: streamState.streamId,
     resumedTier,
+    resumedSource,
     model: selectedModel.value || "",
     promptLen: String(prompt.length),
     attachments: String(attachments.value.length + consumedImages.length),
@@ -8651,6 +8756,7 @@ async function send() {
         const sessionScopedEvent =
           data.type === "tool_start" ||
           data.type === "tool_done" ||
+          data.type === "cost_progress" ||
           data.type === "cooling_down" ||
           data.type === "chart" ||
           data.type === "html_ready" ||
@@ -8895,6 +9001,15 @@ async function send() {
             }
             break;
 
+          case "cost_progress": {
+            const tc = toolCalls.find((item) => item.id === data.toolCallId && item.tool === "QueryAzure" && !item.done);
+            if (tc && data.checkedScopes > (tc.costProgress?.checkedScopes || 0)) {
+              tc.costProgress = data;
+              perSessionToolCalls.set(streamingId, [...toolCalls]);
+              toolCalls = perSessionToolCalls.get(streamingId);
+            }
+            break;
+          }
           case "tool_done":
             activeTools.value = activeTools.value.filter(
               (t) => t !== data.tool,
@@ -11087,6 +11202,7 @@ async function send() {
 }
 .access-actions { margin-top: 8px; }
 .consent-actions { justify-content: center; }
+.consent-actions span { flex-basis: 100%; }
 .access-actions .follow-up-btn { margin: 0; }
 /* Marks a section whose questions are about a feature in preview. */
 .starter-badge {
@@ -12291,6 +12407,19 @@ async function send() {
 }
 
 /* ── Input area ── */
+.file-index, .pricing-intake {
+  max-height: 32dvh;
+  overflow-y: auto;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--ink);
+  font-size: var(--text-label-size);
+  line-height: var(--text-label-line);
+}
+.file-index summary { cursor: pointer; }
+.file-index button { display: block; text-align: left; overflow-wrap: anywhere; }
+.pricing-intake p { margin: 4px 0; }
 .input-area {
   flex-shrink: 0;
   padding: 12px 24px;

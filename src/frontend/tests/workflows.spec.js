@@ -984,10 +984,18 @@ test("unfinished maturity and non-success job outcomes stay visible", async ({ p
     enabled: index !== 1, lastRunUtc: new Date().toISOString(),
     nextRunUtc: new Date(Date.now() + 60000).toISOString(),
   }));
-  const { errors } = await arrange(page, [{ type: "message", content: "One source was missing." }], undefined,
+  const { errors, requests } = await arrange(page, [
+    { type: "tool_start", tool: "QueryAzure", id: "source", args: "{}" },
+    { type: "tool_done", tool: "QueryAzure", id: "source", success: true, coverage: { state: "access_required" } },
+    { type: "message", content: "One source was missing." },
+  ], undefined,
     { azureConnected: true, jobs });
   await send(page, "Score my Walk-level FinOps maturity");
   await expect(page.locator(".assessment-incomplete")).toContainText("assessment unfinished");
+  await expect(page.locator(".assessment-incomplete")).toContainText("Access required");
+  await page.getByRole("button", { name: "Review and continue" }).click();
+  await expect(page.locator("textarea")).toHaveValue(/^Score my Walk-level FinOps maturity\nKeep the original scope/);
+  expect(requests).toHaveLength(1);
   if (testInfo.project.name === "mobile") await page.locator(".portal-burger").click();
   for (const job of jobs) {
     const row = page.locator(".job-row").filter({ hasText: job.name });
@@ -1261,6 +1269,43 @@ test("a send that bounces as busy attaches to the running turn", async ({
   expect(errors).toEqual([]);
 });
 
+test("pricing collects required inputs locally and sends only an explicit edited estimate", async ({ page }, testInfo) => {
+  if (testInfo.project.name === "mobile") await page.setViewportSize({ width: 320, height: 568 });
+  const { requests, errors } = await arrange(page, [{ type: "message", content: "An estimate." }]);
+  await page.getByRole("button", { name: "Price my own setup", exact: true }).click();
+  await expect(page.locator("#pricing-input-help")).toContainText("size or tier, region");
+  await expect(page.locator("#pricing-input-help")).toContainText("unit rates outside the total");
+  await expect(page.locator("textarea")).toBeInViewport({ ratio: 1 });
+  await page.getByRole("button", { name: "Use editable example" }).click();
+  await expect(page.locator("textarea")).toHaveValue(/Premium SSD/);
+  expect(requests).toHaveLength(0);
+  await send(page, "One D4s v5 VM, Windows, West Europe, EUR");
+  expect(requests).toHaveLength(1);
+  expect(requests[0].prompt).toContain("One D4s v5 VM, Windows, West Europe, EUR");
+  expect(requests[0].prompt).not.toContain("East US");
+  await expect(page.locator(".pricing-intake")).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test("base sign-in explains the identity boundary and never transfers a question", async ({ page }) => {
+  const options = { azureConnected: false };
+  const { requests, errors } = await arrange(page, [
+    { type: "consent_required", actions: [{ href: "/auth/microsoft?tier=base" }] },
+    { type: "message", content: "Connect to see costs." },
+  ], undefined, options);
+  await send(page, "Synthetic billing question");
+  await expect(page.locator(".consent-actions")).toContainText("separate chat");
+  await page.route("**/auth/microsoft?tier=base", (route) =>
+    route.fulfill({ status: 302, headers: { location: "/" } }));
+  options.azureConnected = true;
+  await page.locator(".consent-actions a").click();
+  await expect(page.locator(".access-notice")).toContainText("Nothing from your signed-out chat was transferred");
+  await expect(page.getByRole("button", { name: "Review question" })).toHaveCount(0);
+  await expect(page.locator("textarea")).toHaveValue("");
+  expect(requests).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
 test("Copilot access is checked before sending; consent return never resends a question", async ({ page }) => {
   const options = { azureConnected: true };
   const { requests, errors } = await arrange(page, [{ type: "message", content: "Azure charges only." }], undefined, options);
@@ -1279,9 +1324,22 @@ test("Copilot access is checked before sending; consent return never resends a q
     route.fulfill({ status: 302, headers: { location: "/" } }));
   options.graphTier = "copilotcost";
   await grant.click();
+  await expect(page.getByRole("button", { name: "Review question" })).toBeVisible();
+  await page.evaluate(() => {
+    window.reviewEvents = [];
+    window.__trackAppInsightsEvent = (name, properties) => {
+      if (["chat.connect.review", "chat.stream.start"].includes(name)) window.reviewEvents.push(properties);
+    };
+  });
   await page.getByRole("button", { name: "Review question" }).click();
   await expect(page.locator("textarea")).toHaveValue(allCostsSection.prompts[0].prompt);
   expect(requests).toHaveLength(0);
+  await page.getByRole("button", { name: "Send message" }).click();
+  await expect.poll(() => requests.length).toBe(1);
+  const tracking = await page.evaluate(() => window.reviewEvents);
+  expect(tracking[0]).toEqual({ tier: "copilotcost", source: "starter" });
+  expect(tracking[1]).toMatchObject({ resumedTier: "copilotcost", resumedSource: "starter" });
+  expect(JSON.stringify(tracking)).not.toContain(requests[0].prompt);
   expect(errors).toEqual([]);
 });
 
@@ -1336,6 +1394,36 @@ test("partial coverage, access and all report files survive a turn and replay", 
   await expect(page.locator("a[download]")).toHaveCount(2);
   await expect(page.locator(".artifact-expired")).toHaveCount(1);
   await expect(page.locator(".html-deck-card-btn--preview")).toHaveCount(1);
+  expect(errors).toEqual([]);
+});
+
+test("only explicit report corrections supersede a file; the index finds the original card on replay", async ({ page }) => {
+  const ids = [1, 2, 3].map((n) => String(n).repeat(32));
+  const files = ids.map((fileId) => ({ type: "html_ready", fileId, fileName: "report.html", slideCount: "2 rows" }));
+  files[2].replacesFileId = ids[0];
+  const history = { messages: [] };
+  const { errors, requests } = await arrange(page, [...files, { type: "message", content: "Two reports." }], history);
+  await send(page, "Create reports");
+  const check = async () => {
+    await expect(page.locator(`#artifact-${ids[0]}`)).toContainText("Superseded");
+    await expect(page.locator(`#artifact-${ids[0]} a`)).toHaveCount(0);
+    await expect(page.locator(`#artifact-${ids[2]}`)).toContainText("Corrected version");
+    await expect(page.locator("a[download]")).toHaveCount(2);
+    await page.getByText("Files in this chat (2)", { exact: true }).click();
+    await page.locator(".file-index button").filter({ hasText: "Corrected version" }).click();
+    await expect(page.locator(`#artifact-${ids[2]}`)).toBeFocused();
+    await expect(page.locator(`#artifact-${ids[2]} a[download]`)).toHaveAttribute("href", `/api/download/file/${ids[2]}`);
+  };
+  await check();
+  history.messages = [
+    { role: "user", content: "Create reports" },
+    { role: "assistant", content: "Two reports.", artifacts: files },
+    { role: "user", content: "What next?" },
+    { role: "assistant", content: "More context.".repeat(200) },
+  ];
+  await page.reload();
+  await check();
+  expect(requests).toHaveLength(1);
   expect(errors).toEqual([]);
 });
 
@@ -2076,6 +2164,22 @@ test("activity row narrates tools and reasoning, then gives way to the answer", 
   ).toBeTruthy();
   expect(errors).toEqual([]);
   expect(browserErrors).toEqual([]);
+});
+
+test("billing progress stays with the active tool and preserves gaps", async ({ page }) => {
+  const { errors } = await arrangeActivityStream(page);
+  await startActivityTurn(page);
+  await emitActivity(page, { type: "tool_start", tool: "QueryAzure", id: "bill", args: {} });
+  const progress = { type: "cost_progress", toolCallId: "bill", checkedScopes: 8, total: 16, unavailable: 1 };
+  await emitActivity(page, progress);
+  await emitActivity(page, { ...progress, toolCallId: "another", checkedScopes: 15 });
+  await emitActivity(page, { ...progress, checkedScopes: 7 });
+  await expect(page.locator(".stream-activity")).toContainText("8 of 16 · 1 with gaps");
+  await emitActivity(page, { type: "tool_done", tool: "QueryAzure", id: "bill", success: true, result: "{}", coverage: { state: "partial" } });
+  await expect(page.locator(".stream-activity")).not.toContainText("Billing scopes");
+  await page.evaluate(() => window.__activity.finish("Partial scope."));
+  await expect(page.locator(".action-btn--stop")).toHaveCount(0);
+  expect(errors).toEqual([]);
 });
 
 test("activity motion respects reduced motion and hidden tabs", async ({

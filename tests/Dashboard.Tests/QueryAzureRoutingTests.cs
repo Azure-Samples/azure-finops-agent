@@ -206,6 +206,63 @@ public sealed class QueryAzureRoutingTests
         Assert.Equal((true, true, false), EvidenceInspector.Inspect(result));
     }
 
+    private const string PriceSheet = "https://management.azure.com/subscriptions/s/providers/Microsoft.Consumption/pricesheets/default";
+
+    [Theory]
+    [InlineData("$top=1001")]
+    [InlineData("%24top=0")]
+    [InlineData("$top=100&$top=50")]
+    public async Task InvalidPriceSheetSizeFailsBeforeDispatch(string query)
+    {
+        var result = await InvokeAsync(new AIFunctionArguments { ["url"] = PriceSheet + "?" + query });
+        Assert.StartsWith("HTTP 400", result);
+        Assert.Contains("1 to 1000", result);
+        Assert.Contains("No request was sent", result);
+    }
+
+    [Fact]
+    public async Task NegotiatedRatesFollowTheNestedPriceSheetLink()
+    {
+        var origin = new Uri(PriceSheet + "?$expand=properties/meterDetails&$top=1000");
+        var link = origin.AbsoluteUri + "&$skiptoken=page%2B2";
+        var first = "HTTP 200 OK\n" + JsonSerializer.Serialize(new { properties = new { pricesheets = new[] { new { unitPrice = 1 } }, nextLink = link } });
+        var result = await PaginateAsync(first, origin, 2, next =>
+        {
+            Assert.Equal(link, next.AbsoluteUri);
+            return Task.FromResult("HTTP 200 OK\n{\"properties\":{\"pricesheets\":[{\"unitPrice\":2}]}}");
+        });
+        using var body = JsonDocument.Parse(ResponseShaper.SplitPreamble(result).Body);
+        Assert.Equal(2, body.RootElement.GetProperty("properties").GetProperty("pricesheets").GetArrayLength());
+        Assert.True(body.RootElement.GetProperty("complete").GetBoolean());
+        Assert.Equal("complete", EvidenceInspector.Classify("QueryAzure", true, result).State);
+    }
+
+    [Fact]
+    public async Task PriceSheetGapsSurviveProjectionAndCombine()
+    {
+        var origin = new Uri(PriceSheet);
+        string Page(string link) => "HTTP 200 OK\n" + JsonSerializer.Serialize(new { properties = new { pricesheets = new[] { 1 }, nextLink = link } });
+        const string link = PriceSheet + "?$skiptoken=next";
+        string[] invalid = [link.Replace("/s/", "/other/"), link.Replace("management.azure.com", "example.org"), link + "&$top=1001", link + "&$filter=changed"];
+        foreach (var next in invalid)
+        {
+            var refused = await PaginateAsync(Page(next), origin, 10, _ => throw new InvalidOperationException("Must not fetch."));
+            Assert.Contains("\"complete\":false", refused);
+        }
+        var capped = await PaginateAsync(Page(link), origin, 1, _ => throw new InvalidOperationException());
+        var failed = await PaginateAsync(Page(link), origin, 10, _ => throw new TimeoutException());
+        var repeated = await PaginateAsync(Page(link), origin, 10, _ => Task.FromResult(Page(link + "&$top=1")));
+        foreach (var response in new[] { Page(link), capped, failed, repeated })
+        {
+            Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, response).State);
+            var cropped = Crop(response, "properties.pricesheets.Count()", null, CancellationToken.None);
+            Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, cropped).State);
+            var combined = await FanOutAsync([PriceSheet], "GET", null, "", (_, _) => Task.FromResult(response),
+                CancellationToken.None, "responses[0].properties.pricesheets.Count()");
+            Assert.Equal("partial", EvidenceInspector.Classify("QueryAzure", true, combined).State);
+        }
+    }
+
     [Fact]
     public async Task MissingCopilotConsentReturnsOneActionInsteadOfOneFailurePerDay()
     {

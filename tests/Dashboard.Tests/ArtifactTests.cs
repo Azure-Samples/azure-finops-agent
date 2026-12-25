@@ -102,6 +102,80 @@ public sealed class ArtifactTests
         finally { ArtifactStore.Default.Remove(identifier, 101); }
     }
 
+    [Fact]
+    public async Task ReportBindsWholeSourceRowsAndOnlyReplacesAnExplicitSameTurnFile()
+    {
+        using var context = new ToolExecutionContext("files", 101, default);
+        var data = AzureQueryTools.Crop("HTTP 200 OK\n{\"value\":[{\"name\":\"pair-a\",\"id\":\"one\"},{\"name\":\"pair-b\",\"id\":\"two\"}]}",
+            "value.Select(x => new { x.name, x.id })", null, default);
+        var key = data.Split('\n').Single(line => line.StartsWith("rowsRef: ")).Split(' ')[1];
+        async Task<string> Generate(long owner, object sheet, string? replaces = null)
+        {
+            var args = new AIFunctionArguments
+            {
+                ["format"] = "csv", ["filename"] = "test",
+                ["dataJson"] = JsonSerializer.Serialize(new { title = "Synthetic", sheets = new[] { sheet } })
+            };
+            if (replaces is not null) args["replacesFileId"] = replaces;
+            return (await new ReportTools(owner).Create().Single().InvokeAsync(args))!.ToString()!;
+        }
+        var sheet = new { rowsRef = key, columns = new[] { "id", "name" } };
+        Assert.StartsWith("Error:", await Generate(202, sheet));
+        Assert.StartsWith("Error:", await Generate(101, new { columns = sheet.columns, sourceRowCount = 2,
+            rows = new[] { new[] { "two", "pair-a" }, new[] { "on", "pair-b" } } }));
+        Assert.StartsWith("Error:", await Generate(101, new { rowsRef = key, rows = new[] { new[] { "tw", "pair" } } }));
+        Assert.StartsWith("Error:", await Generate(101, new { rowsRef = key, columns = new[] { "unknown" } }));
+        var originals = new List<string>();
+        async Task<string> Make(string? previous = null)
+        {
+            var marker = await Generate(101, sheet, previous);
+            Assert.StartsWith("__HTML_READY__:", marker);
+            originals.Add(marker.Split(':')[1]);
+            return marker;
+        }
+        try
+        {
+            await Make();
+            await Make();
+            var correction = await Make(originals[0]);
+            var entry = ArtifactStore.Default.Find(originals[2], 101)!;
+            Assert.Equal(["id,name", "one,pair-a", "two,pair-b"], await File.ReadAllLinesAsync(entry.Path));
+            Assert.Null(ArtifactStore.Default.Find(originals[1], 101)!.ReplacesFileId);
+            var restored = JsonSerializer.SerializeToElement(ArtifactStore.Default.ReadyFile(correction, 101)!.Value.Payload);
+            Assert.Equal(originals[0], restored.GetProperty("replacesFileId").GetString());
+            Assert.StartsWith("Error:", await Generate(101, sheet, originals[0]));
+            using var later = new ToolExecutionContext("files", 101, default);
+            Assert.StartsWith("Error:", await Generate(101, sheet));
+            Assert.StartsWith("Error:", await Generate(101, new { columns = new[] { "name" }, rows = new[] { new[] { "x" } } }, originals[1]));
+        }
+        finally { foreach (var id in originals) ArtifactStore.Default.Remove(id, 101); }
+    }
+
+    [Fact]
+    public async Task AvailableRowsRemainPartialWhenExportedFromACombinedRead()
+    {
+        using var context = new ToolExecutionContext("partial", 101, default);
+        var result = await AzureQueryTools.FanOutAsync(["/a", "/b"], "GET", null, null,
+            (url, _) => Task.FromResult(url == "/a" ? "HTTP 200 OK\n{\"value\":[{\"cost\":9}]}" : "HTTP 403 Forbidden\n{}"),
+            default, "responses.SelectMany(r => r.value).Select(r => new { r.cost })");
+        var reference = result.Split('\n').Single(line => line.StartsWith("rowsRef: ")).Split(' ')[1];
+        var report = await new ReportTools(101).Create().Single().InvokeAsync(new AIFunctionArguments
+        {
+            ["format"] = "html",
+            ["dataJson"] = JsonSerializer.Serialize(new { title = "Test", sheets = new[] { new { name = "Costs", rowsRef = reference } } })
+        });
+        var marker = report!.ToString()!;
+        Assert.StartsWith("__HTML_READY__:", marker);
+        var id = marker.Split(':')[1];
+        try
+        {
+            Assert.Contains("Partial coverage", marker);
+            var file = ArtifactStore.Default.Find(id, 101)!;
+            Assert.Contains("Unavailable scopes are unknown", await File.ReadAllTextAsync(file.Path));
+        }
+        finally { ArtifactStore.Default.Remove(id, 101); }
+    }
+
     [Theory]
     [InlineData(null, 1)]
     [InlineData(101L, -1)]

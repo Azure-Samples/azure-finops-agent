@@ -1,11 +1,12 @@
 using System.ComponentModel;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AzureFinOps.Dashboard.Auth;
 using Microsoft.Extensions.AI;
 
 namespace AzureFinOps.Dashboard.AI.Tools;
 
-public sealed class ScoreTools
+public sealed partial class ScoreTools
 {
     private const int MaxHistoryEntries = 100;
     private static readonly Dictionary<string, string[]> Dimensions = new(StringComparer.Ordinal)
@@ -15,6 +16,24 @@ public sealed class ScoreTools
         ["run"] = ["execreporting", "chargeback", "uniteconomics", "anomaly", "allocation", "aicost"],
         ["playbook"] = ["budgets", "alerts", "anomaly", "egress", "reservations", "tagging"],
     };
+
+    [GeneratedRegex(@"(?:^|[.?!]\s+)score my (crawl|walk|run|playbook)(?:-level)? (?:finops )?maturity\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LevelRequest();
+
+    internal static string? RequestedLevel(string question) =>
+        LevelRequest().Match(question.Trim()) is { Success: true } match ? match.Groups[1].Value.ToLowerInvariant() : null;
+
+    internal static string LevelContext(string level) =>
+        $"[ASSESSMENT: {level} requires {string.Join(", ", Dimensions[level])}. Before answering, finish the readable checks for all requested scopes. " +
+        "Attempted but inaccessible evidence is unknown, never zero. Submit all dimensions together via ReportMaturityScore. " +
+        "If a readable check remains unattempted, do not submit: name exactly what is unfinished and why.]";
+
+    internal static bool IsLevelResult(string level, string result)
+    {
+        var prefix = $"__MATURITY_SCORE__:{level}:";
+        return result.StartsWith(prefix, StringComparison.Ordinal) && Dimensions.TryGetValue(level, out var required)
+            && NormalizeScores(result[prefix.Length..], required) is not null;
+    }
     private static readonly string AgentHome =
         Environment.GetEnvironmentVariable("AGENT_HOME") ?? Environment.GetEnvironmentVariable("COPILOT_HOME")
         ?? Path.Combine(Path.GetTempPath(), "azure-finops-agent");

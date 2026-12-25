@@ -505,6 +505,11 @@ public static class ChatEndpoints
                     LastUploadsContext.TryRemove(activeSessionId, out _);
                 }
                 var contextBits = new List<string>(2);
+                if (!string.IsNullOrEmpty(tokens.AzureToken) && ScoreTools.RequestedLevel(prompt) is { } level)
+                {
+                    turnState.RequestedLevel = level;
+                    contextBits.Add(ScoreTools.LevelContext(level));
+                }
                 if (NewConnectionContext(activeSessionId, connectionContext) is { } changedContext)
                     contextBits.Add(changedContext);
                 if (uploadsContext.Length > 0 && (!LastUploadsContext.TryGetValue(activeSessionId, out var prevUp) || prevUp != uploadsContext))
@@ -689,6 +694,8 @@ public static class ChatEndpoints
                 // other's reporter. Propagated to tool activities via Activity baggage.
                 turnKey = $"{userId}:{activeSessionId}";
                 chatActivity?.SetBaggage("finops.turn.id", turnKey);
+                turnState.ReportCostProgress = (toolCallId, checkedScopes, total, unavailable) =>
+                    SafeEmit(JsonSerializer.Serialize(new { type = "cost_progress", toolCallId, checkedScopes, total, unavailable }));
                 Infrastructure.HttpHelper.RetryReporters[turnKey] = notice =>
                 {
                     logger.LogInformation("EMIT cooling_down sse turn={Turn} attempt={Attempt} status={Status} tool={Tool} waitSec={Wait:F1}",

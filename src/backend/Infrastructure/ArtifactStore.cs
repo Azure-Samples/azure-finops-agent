@@ -7,7 +7,7 @@ namespace AzureFinOps.Dashboard.Infrastructure;
 internal sealed class ArtifactStore
 {
     internal sealed record Entry(string Id, long? Owner, string FileName, string ContentType, DateTime ExpiresUtc,
-        [property: JsonIgnore] string Path);
+        [property: JsonIgnore] string Path, string? ReplacesFileId = null);
     private readonly string _root;
     private readonly object _sync = new();
     private readonly Dictionary<string, Entry> _entries = new(StringComparer.Ordinal);
@@ -38,13 +38,13 @@ internal sealed class ArtifactStore
         Cleanup();
     }
 
-    internal Entry Register(long owner, string fileName, string contentType, byte[] content)
+    internal Entry Register(long owner, string fileName, string contentType, byte[] content, string? replacesFileId = null)
     {
         if (!AllowedTypes.Contains(contentType) || content.Length == 0 || content.Length > 20 * 1024 * 1024)
             throw new InvalidOperationException("Unsupported artifact type or size.");
         var id = Guid.NewGuid().ToString("N");
         var entry = new Entry(id, owner, TempFileHelper.SanitizeFilename(fileName, "report"), contentType,
-            DateTime.UtcNow.AddHours(24), Path.Combine(_root, id + ".data"));
+            DateTime.UtcNow.AddHours(24), Path.Combine(_root, id + ".data"), replacesFileId);
         lock (_sync)
         {
             Cleanup();
@@ -77,7 +77,8 @@ internal sealed class ArtifactStore
         var expiresUtc = entry?.ExpiresUtc;
         var expired = entry is null;
         if (!script)
-            return (fileId, false, new { type = "html_ready", fileId, fileName, expired, expiresUtc, slideCount = parts.ElementAtOrDefault(3) ?? "" });
+            return (fileId, false, new { type = "html_ready", fileId, fileName, expired, expiresUtc,
+                replacesFileId = entry?.ReplacesFileId, slideCount = parts.ElementAtOrDefault(3) ?? "" });
         return (fileId, true, new
         {
             type = "script_ready", fileId, fileName, expired, expiresUtc,

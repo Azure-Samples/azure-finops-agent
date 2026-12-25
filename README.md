@@ -70,7 +70,11 @@ The start page offers the questions customers ask most, and the line under the t
 | Agent 365, Foundry or API Center?  | Can we cap AI spending?           | Which database is cheapest?        |
 | Can we allow only approved models? | Why don't costs match my invoice? | Reservation or savings plan?       |
 
-You can also ask your own question about Azure prices or service health, or upload a CSV, TSV, JSON, Excel, PDF, Parquet, text or image file and ask about it. The [demo data](demo-data/README.md) has samples to try.
+**Price my own setup** opens a guide above the message box. Enter each service, size or tier, region and required storage, or edit the example. Change any assumptions before sending. No price request runs until you send.
+
+You can also ask your own question about Azure prices or service health, or upload a CSV, TSV, JSON, Excel, PDF, Parquet, text or image file and ask about it. The [demo data](demo-data/README.md) has samples to try. Signing in starts a separate chat; copy your question first if you want to ask it there.
+
+Use **Files in this chat** to find a previous download without asking the agent to recreate it. Files expire after 24 hours. If the agent corrects a report, use the card marked **Corrected version**.
 
 ### After you connect Azure
 

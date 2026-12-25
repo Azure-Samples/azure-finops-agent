@@ -22,6 +22,8 @@ internal sealed class ToolExecutionContext : IDisposable
     internal ConcurrentDictionary<string, long> ToolDurations { get; } = new(StringComparer.Ordinal);
     internal ConcurrentDictionary<string, byte> RetriedCalls { get; } = new(StringComparer.Ordinal);
     internal ConcurrentDictionary<string, byte> ReportedLevels { get; } = new(StringComparer.Ordinal);
+    internal ConcurrentDictionary<string, byte> IssuedReports { get; } = new(StringComparer.Ordinal);
+    internal ConcurrentDictionary<string, byte> ReportSchemas { get; } = new(StringComparer.Ordinal);
 
     internal TurnExecution? Turn => SessionId is not null && TurnExecution.Active.TryGetValue(SessionId, out var turn)
         && turn.UserId == UserId ? turn : null;
@@ -30,18 +32,26 @@ internal sealed class ToolExecutionContext : IDisposable
     private const int ReadBudget = 4 * 1024 * 1024;
     private readonly Lazy<MemoryCache> _reads = new(() => new(new MemoryCacheOptions { SizeLimit = ReadBudget }));
     internal ConcurrentDictionary<string, SemaphoreSlim> PriceReads { get; } = new(StringComparer.Ordinal);
-    internal CachedRead? FindRead(string key) =>
-        _reads.IsValueCreated && Turn?.IsScheduled != true ? _reads.Value.Get<CachedRead>(key) : null;
+    internal bool Interactive => UserId.HasValue && !string.IsNullOrEmpty(SessionId) &&
+        !CancellationToken.IsCancellationRequested && Turn?.IsScheduled != true;
+    internal T? Find<T>(string key) where T : class =>
+        _reads.IsValueCreated && Interactive ? _reads.Value.Get<T>(key) : null;
+    internal CachedRead? FindRead(string key) => Find<CachedRead>(key);
 
-    internal void RememberRead(string key, string response, DateTimeOffset retrievedUtc)
+    internal void RememberRead(string key, string response, DateTimeOffset retrievedUtc) =>
+        Remember(key, new CachedRead(response, retrievedUtc), response.Length);
+
+    internal bool Remember<T>(string key, T value, int characters, bool forReport = false) where T : class
     {
-        var size = (response.Length + key.Length) * 2L;
-        if (size > ReadBudget || CancellationToken.IsCancellationRequested || Turn?.IsScheduled == true) return;
-        _reads.Value.Set(key, new CachedRead(response, retrievedUtc), new MemoryCacheEntryOptions
+        var size = (characters + (long)key.Length) * 2;
+        if (size > ReadBudget || !Interactive) return false;
+        _reads.Value.Set(key, value, new MemoryCacheEntryOptions
         {
             Size = size,
-            AbsoluteExpirationRelativeToNow = CostQueryCoordinator.FreshLifetime
+            // Already-projected rows may be needed at the end of a long assessment. They cannot answer another query.
+            AbsoluteExpirationRelativeToNow = forReport ? null : CostQueryCoordinator.FreshLifetime
         });
+        return _reads.Value.TryGetValue(key, out _);
     }
 
     internal static void MarkRetry()

@@ -542,6 +542,27 @@ AppEvents
         log(f"browser telemetry: {len(rows)} events in {len(sessions)} conversations")
         return sessions
 
+    def consent_counts(self) -> list[dict]:
+        # Returns can have no session ID or a different owner. Never join a sign-in to a conversation.
+        return self.log_analytics(f"""
+let since = datetime({self.cutoff.isoformat()});
+let excluded = dynamic({json.dumps(self.args.exclude_country)});
+let flaggedBrowsers = union AppEvents, AppPageViews
+    | where TimeGenerated >= since and ClientCountryOrRegion in (excluded) and isnotempty(UserId)
+    | distinct UserId;
+AppEvents
+| where TimeGenerated >= since and ClientCountryOrRegion !in (excluded) and UserId !in (flaggedBrowsers)
+| where Name in ('chat.connect.click', 'chat.connect.return', 'chat.connect.review', 'chat.stream.start')
+| extend tier = tostring(iff(Name == 'chat.stream.start', Properties.resumedTier, Properties.tier)),
+         origin = tostring(iff(Name == 'chat.stream.start', Properties.resumedSource, Properties.source))
+| where tier in ('base','all','licenses','chargeback','copilotcost','copilotchanges','storage','loganalytics','github')
+| extend origin = iff(origin in ('starter','sidebar','chat'), origin, 'unknown')
+| summarize clicks=countif(Name == 'chat.connect.click'), returns=countif(Name == 'chat.connect.return'),
+    usable=countif(Name == 'chat.connect.return' and tostring(Properties.usable) == 'true'),
+    reviews=countif(Name == 'chat.connect.review'), resendStarts=countif(Name == 'chat.stream.start') by tier, origin
+| order by tier, origin
+""")
+
     def server_logs(self) -> dict[str, list]:
         """Warnings, errors and exceptions logged while serving each turn, by the turn's request.id."""
         # One browser page reuses its OperationId for every turn it sends, so a line is matched to a turn only
@@ -679,6 +700,31 @@ union
         return streams
 
     @staticmethod
+    def browser_evidence(stream: dict | None, saved: bool) -> dict | None:
+        if stream is None:
+            return None
+        done = stream["done"] or {}
+        delivery = "recovered" if stream["recovered"] else done.get("delivery")
+
+        def flag(name):
+            return {"true": True, "false": False}.get(str(done.get(name)).lower())
+
+        committed, renderable = flag("committedToView"), flag("renderable")
+        live = delivery == "rendered" if delivery else (
+            committed and renderable if committed is not None and renderable is not None else None)
+        evidence = {
+            "firstTextSeconds": stream["firstTextSeconds"], "severed": stream["severed"],
+            "attachments": stream["attachments"], "delivery": delivery, "renderedLive": live,
+            "committedToView": committed, "renderable": renderable, "answerSaved": saved,
+            "switchedAway": committed is False if committed is not None else None,
+        }
+        if delivery == "unseen" and committed and renderable and saved:
+            evidence["deliveryMeaning"] = (
+                "The saved reply was committed to the active conversation while the tab was hidden. "
+                "It was available on return. Whether the user read it is unknown.")
+        return evidence
+
+    @staticmethod
     def run_summary(runs: list[dict]) -> dict | None:
         if not runs:
             return None
@@ -752,7 +798,8 @@ union
                 linked = {id(r): r for r in (by_call.get(call_id) for call_id in by_id) if r}
                 runs = list(linked.values())
             turn.update(runs=runs, requestId=record["RequestId"] if record else None)
-            done = (stream or {}).get("done") or {}
+            outputs = [c["tool"] for c in calls if c["tool"] in VISIBLE_OUTPUT_TOOLS and c.get("success")]
+            saved = bool(outputs or approvals or any((a or "").strip() for a in answers))
             output.append({
                 "turn": index + 1,
                 "at": turn["at"],
@@ -762,22 +809,12 @@ union
                 "toolCalls": calls,
                 "approvalRequests": approvals,
                 "answers": answers,
-                "visibleOutputs": [c["tool"] for c in calls if c["tool"] in VISIBLE_OUTPUT_TOOLS and c.get("success")]
-                                  + [f"consent button: {label}" for label in consent],
+                "visibleOutputs": outputs + [f"consent button: {label}" for label in consent],
                 "errors": errors,
                 "outcome": {"status": record.get("Status"), "toolsFailed": record.get("ToolsFailed"),
                             "artifacts": len(record.get("ArtifactIds") or [])} if record else None,
                 "seconds": round((last - at).total_seconds(), 1),
-                # renderedLive: shown in the open conversation; switchedAway: the user was viewing another conversation
-                # when it finished (it shows when they return); severed: the live stream broke and the app recovers the saved answer.
-                # attachments: files or images the user attached to this message; attached images are not in the record.
-                "browser": {"firstTextSeconds": stream["firstTextSeconds"], "severed": stream["severed"],
-                            "attachments": stream["attachments"],
-                            "delivery": "recovered" if stream["recovered"] else done.get("delivery"),
-                            "renderedLive": done["delivery"] == "rendered" if done.get("delivery") else
-                            done.get("committedToView") == "true" and done.get("renderable") == "true" if done else None,
-                            "switchedAway": done.get("committedToView") == "false" if done else None}
-                if stream else None,
+                "browser": self.browser_evidence(stream, saved),
                 "run": self.run_summary(runs),
                 "userRating": ratings.get(turn["number"]) if turn["number"] else None,
             })
@@ -800,7 +837,8 @@ union
             raise SystemExit("--out must be outside the repository")
         (out / "conversations").mkdir(parents=True, exist_ok=True)
 
-        loaders = {"records": self.turn_records, "entra": self.entra_index, "runs": self.agent_runs, "browser": self.browser_telemetry}
+        loaders = {"records": self.turn_records, "entra": self.entra_index, "runs": self.agent_runs,
+                   "browser": self.browser_telemetry, "consent": self.consent_counts}
         if args.diagnostics:
             loaders["serverLogs"] = self.server_logs
         with cf.ThreadPoolExecutor(len(loaders)) as pool:
@@ -933,6 +971,7 @@ union
             "clientCountryKnown": sum(1 for r in manifest if r["clientCountries"]),
             "byClientCountry": dict(Counter(c for r in manifest for c in r["clientCountries"] or []).most_common()),
             "excludedCountries": args.exclude_country, "excluded": dict(excluded), "droppedAsTooLarge": dropped,
+            "consentEventCounts": loaded["consent"],
             "userRatings": {"up": sum(r["userRatings"]["up"] for r in manifest), "down": sum(r["userRatings"]["down"] for r in manifest)},
             "limits": {"maxChars": args.max_chars, "maxToolResult": args.max_tool_result, "maxArguments": args.max_arguments},
             "diagnostics": args.diagnostics, "contentPseudonymised": not args.no_redact_content,

@@ -1,5 +1,8 @@
 using System.Text.Json;
 using AzureFinOps.Dashboard.AI.Tools;
+using AzureFinOps.Dashboard.Auth;
+using AzureFinOps.Dashboard.Infrastructure;
+using Microsoft.Extensions.AI;
 
 namespace AzureFinOps.Dashboard.Tests;
 
@@ -82,6 +85,78 @@ public class QueryFanOutTests
         Assert.Empty(probe.Calls);
         Assert.Null(AzureQueryTools.ValidateCostQueryBody(path, period.Replace("2026-01-31", "2025-12-31")));
         Assert.Null(AzureQueryTools.ValidateCostQueryBody("/providers/Microsoft.CostManagement/forecast", period));
+    }
+
+    [Fact]
+    public async Task ReprojectingARealBatchPreservesScopeOrderDenialsAndCorrectionsWithoutDispatch()
+    {
+        using var context = new ToolExecutionContext("batch", 101, default);
+        var owner = new UserTokens { UserId = 101, AzureToken = "synthetic" };
+        var urls = Enumerable.Range(0, 18).Select(_ => $"/subscriptions/{Guid.NewGuid()}/providers/Microsoft.CostManagement/query").ToArray();
+        var body = JsonSerializer.SerializeToElement(new { type = "ActualCost" });
+        var retrieved = DateTimeOffset.UtcNow.AddSeconds(-15);
+        string Source(int cost) => CostQueryCoordinator.WithCacheStatus(
+            "HTTP 200 OK\n" + JsonSerializer.Serialize(new { rows = new[] { new { cost } } }),
+            "queried", retrieved, default, "Synthetic data")!;
+        var (read, probe) = Create(url => url == urls[3] ? "HTTP 403 Forbidden\n{}"
+            : url == urls[15] ? "HTTP 502 BadGateway\n{}" : Source(Array.IndexOf(urls, url) + 1));
+        var first = await CostBatch.ReadAsync(owner, urls, body, "", "", read, default);
+        var id = first.Split('\n').Single(line => line.StartsWith("batchRef: ")).Split(' ')[1];
+        const string rank = "responses.SelectMany(r => r.rows).OrderByDescending(r => r.cost).Select(r => r.cost)";
+        var query = new AzureQueryTools(owner).Create().First();
+        async Task<string> Rank() => (await query.InvokeAsync(new AIFunctionArguments { ["batchRef"] = id, ["combine"] = rank }))!.ToString()!;
+        Assert.StartsWith("PARTIAL RESULT: 2 of 18", await Rank());
+        CostBatch.RecordCorrection(owner, urls[15], JsonSerializer.SerializeToElement(new { type = "AmortizedCost" }), Source(100));
+        Assert.StartsWith("PARTIAL RESULT: 2 of 18", await Rank());
+        CostBatch.RecordCorrection(owner, urls[15], body, Source(16));
+        var result = await Rank();
+        Assert.StartsWith("PARTIAL RESULT: 1 of 18", result);
+        Assert.Contains($"[4] {urls[3]}\nHTTP 403", result);
+        Assert.EndsWith("[18,17,16,15,14,13,12,11,10,9,8,7,6,5,3,2,1]", result);
+        Assert.Contains("\"cacheStatus\":\"cached\"", result);
+        var timestamps = result.Split('\n').Where(line => line.StartsWith("Coverage: ")).ToArray();
+        Assert.Equal(17, timestamps.Length);
+        foreach (var line in timestamps)
+        {
+            using var metadata = JsonDocument.Parse(line["Coverage: ".Length..]);
+            Assert.Equal(retrieved, metadata.RootElement.GetProperty("_finops").GetProperty("retrievedAtUtc").GetDateTimeOffset());
+        }
+        Assert.True(EvidenceInspector.Inspect(result) is { Partial: true, Fresh: false });
+        Assert.Equal(18, probe.Calls.Count);
+        var overrideAttempt = await query.InvokeAsync(new AIFunctionArguments { ["batchRef"] = id, ["combine"] = rank, ["body"] = body });
+        Assert.Contains("No request was sent", overrideAttempt!.ToString());
+        owner.AzureToken = "different";
+        Assert.StartsWith("Error:", await Rank());
+        owner.AzureToken = "synthetic";
+        using var later = new ToolExecutionContext("batch", 101, default);
+        Assert.StartsWith("Error:", await Rank());
+    }
+
+    [Fact]
+    public async Task InvalidOrDuplicateScopeDoesNotDispatchAnyLineOfACostBatch()
+    {
+        var (read, probe) = Create();
+        var valid = $"/subscriptions/{Guid.NewGuid()}/providers/Microsoft.CostManagement/query";
+        foreach (var other in new[] { valid, "https://management.azure.com" + valid, "/subscriptions/short/providers/Microsoft.CostManagement/query" })
+        {
+            var error = await CostBatch.ReadAsync(new UserTokens(), [valid, other], null, "", "", read, default);
+            Assert.Contains("No request was sent", error);
+        }
+        Assert.Empty(probe.Calls);
+    }
+
+    [Fact]
+    public async Task ExpiredBatchInputsDoNotBecomeAPartialOrNewerRanking()
+    {
+        using var context = new ToolExecutionContext("batch", 101, default);
+        var owner = new UserTokens { UserId = 101, AzureToken = "synthetic" };
+        var urls = Enumerable.Range(0, 2).Select(_ => $"/subscriptions/{Guid.NewGuid()}/providers/Microsoft.CostManagement/query").ToArray();
+        var (read, probe) = Create(url => CostQueryCoordinator.WithCacheStatus("HTTP 200 OK\n{\"cost\":5}", "cached",
+            url == urls[0] ? DateTimeOffset.UtcNow.AddMinutes(-3) : DateTimeOffset.UtcNow, default, "Synthetic data")!);
+        var result = await CostBatch.ReadAsync(owner, urls, JsonSerializer.SerializeToElement(new { type = "ActualCost" }), "", "", read, default);
+        var id = result.Split('\n').Single(line => line.StartsWith("batchRef: ")).Split(' ')[1];
+        Assert.StartsWith("Error: cost batch unavailable", await CostBatch.ReprojectAsync(owner, id, "responses.Count()", default));
+        Assert.Equal(2, probe.Calls.Count);
     }
 
     // Four storage accounts without a lifecycle policy were reported as "unconfirmed" instead of "none".
