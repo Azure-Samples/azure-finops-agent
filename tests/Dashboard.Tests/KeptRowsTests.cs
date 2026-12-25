@@ -172,6 +172,19 @@ public sealed class KeptRowsTests
         Assert.Contains("at most 10 sheets", await Report("xlsx", $"{{\"sheets\":[{string.Join(',', Enumerable.Repeat(many, 11))}]}}"));
         Assert.Contains("at most 50 columns", await Report("csv", $"{{\"sheets\":[{{\"rowsFrom\":\"many\",\"columns\":[{string.Join(',', Enumerable.Repeat("\"i\"", 51))}]}}]}}"));
         Assert.Contains("over 2 MB", await Report("csv", "{\"sheets\":[{\"rowsFrom\":\"wide\",\"columns\":[\"name\",\"name\",\"name\"]}]}"));
+
+        // Rows the model wrote itself count towards the same limit, and so do the escapes of a nested value.
+        Assert.Contains("over 2 MB", await Report("xlsx", $"{{\"sheets\":[{{\"rowsFrom\":\"wide\"}},{{\"columns\":[\"text\"],\"rows\":[[\"{new string('y', 1_200_000)}\"]]}}]}}"));
+        Keep($"HTTP 200 OK\n{{\"data\":[{{\"tags\":{{\"a\":\"{new string('/', 10)}{string.Concat(Enumerable.Repeat("\\\\", 400_000))}\"}}}}]}}", "data", "nested", out _);
+        Assert.Contains("over 2 MB", await Report("csv", "{\"sheets\":[{\"rowsFrom\":\"nested\",\"columns\":[\"tags\",\"tags\"]}]}"));
+    }
+
+    [Fact]
+    public async Task NestedValuesKeepTheirCharacters()
+    {
+        using var turn = new ToolExecutionContext("kept", 101, default);
+        Keep("HTTP 200 OK\n{\"data\":[{\"tags\":{\"owner\":\"Zoë & Søn's\"}}]}", "data", "tags", out _);
+        Assert.Contains("Zoë & Søn's", await Report("csv", "{\"sheets\":[{\"rowsFrom\":\"tags\"}]}"));
     }
 
     [Fact]
@@ -210,6 +223,10 @@ public sealed class KeptRowsTests
             "new { items = responses.SelectMany(r => r.value).Select(v => new { v.name }), total = responses.Sum(r => r.value.Sum(v => v.cost ?? 0)) }", combined));
         Assert.Contains("2 rows as views.items (name)", shown);
         Assert.Contains("\"total\":4", shown);
+
+        // The totals beside the lists were not kept, although the result was called kept whole.
+        Assert.Contains("1 rows as views (total)", shown);
+        Assert.Equal(["total", "4"], (await Report("csv", "{\"sheets\":[{\"rowsFrom\":\"views\"}]}")).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
     }
 
     // A refused result is not charged to the turn: this one was, so a corrected read could then be refused as too large.

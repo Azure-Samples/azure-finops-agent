@@ -35,7 +35,7 @@ public sealed class ReportTools(long owner)
             data = JsonSerializer.Deserialize<JsonElement>(dataJson);
             if (dataJson.Contains("rowsFrom", StringComparison.Ordinal) && JsonNode.Parse(dataJson) is JsonObject report)
             {
-                (var problem, incomplete) = KeptRows.Expand(report);
+                (var problem, incomplete) = KeptRows.Expand(report, dataJson.Length);
                 if (problem is not null) return $"Error: {problem}";
                 data = JsonSerializer.SerializeToElement(report);
             }

@@ -160,6 +160,13 @@ public sealed class SessionQualityGuidanceTests
     // "should be allocated from").
     [InlineData("one is unattached when properties.ipConfiguration and properties.natGateway are both empty")]
     [InlineData("properties.publicIPPrefix only names the prefix it was allocated from and says nothing about attachment")]
+    // The same sweep's other three conditions were left to the model, which tested an empty managedBy in some chats and
+    // diskState in others (Azure REST API spec, DiskState; Learn, VM states and billing; the FinOps toolkit's UnattachedDisks
+    // and StoppedVMs queries, which also leave out Site Recovery's replica disks).
+    [InlineData("a managed disk is unattached when properties.diskState is Unattached")]
+    [InlineData("except one whose tags contain ASR-ReplicaDisk or asrseeddisk, which Azure Site Recovery uses")]
+    [InlineData("stopped but still billed for compute when its power state code is PowerState/stopped, never PowerState/deallocated, and unknown when the code is empty")]
+    [InlineData("an App Service plan is empty when properties.numberOfSites is 0")]
     // Session evaluation of 107 conversations (November 2026). The agent-inventory card, a quarter of all points lost,
     // left its steps without a way to follow them and most of what they need unconfirmed after three page reads.
     [InlineData("up to five procedure pages in total for a table that states what each step needs")]

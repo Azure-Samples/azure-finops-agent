@@ -97,8 +97,8 @@ class SummaryTests(unittest.TestCase):
             verdict("long", 9, 9, {"number": 1, "of": 2, "firstTurn": 1, "lastTurn": 9}, problems=[slow]),
             verdict("long", 4, 1, {"number": 2, "of": 2, "firstTurn": 10, "lastTurn": 10}, "failed", [slow | {"turn": 10}]),
             verdict("short", 6),
-        ], too_large={"long": [11]})
-        self.assertEqual((2, 3, 1), (summary["rated"], summary["verdicts"], summary["turnsTooLargeToRate"]))
+        ])
+        self.assertEqual((2, 3, 0), (summary["rated"], summary["verdicts"], summary["partlyRated"]))
         self.assertEqual(7.25, summary["meanScore"])
         self.assertEqual(2, sum(summary["histogram"].values()))
         self.assertEqual({"partial": 1, "fulfilled": 1}, summary["byClassification"])
@@ -109,6 +109,14 @@ class SummaryTests(unittest.TestCase):
         summary = self.summarize([first, verdict("short", 6)])
         self.assertEqual((1, 1, 2, 6), tuple(summary[key] for key in ("rated", "partlyRated", "verdicts", "meanScore")))
         self.assertEqual(["short"], [row["conversation"] for row in summary["lowest"]])
+
+    def test_a_conversation_with_a_turn_too_large_to_rate_is_left_out(self):
+        rated = [verdict("long", 9, 9, {"number": 1, "of": 2, "firstTurn": 1, "lastTurn": 9}),
+                 verdict("long", 9, 1, {"number": 2, "of": 2, "firstTurn": 11, "lastTurn": 11})]
+        summary = self.summarize([*rated, verdict("short", 6)], too_large={"long": [10]})
+        self.assertEqual((1, 1, 1, 6), tuple(summary[key] for key in ("rated", "partlyRated", "turnsTooLargeToRate", "meanScore")))
+        summary = self.summarize([verdict("short", 6)], too_large={"long": [1, 2]})
+        self.assertEqual((1, 1, 2, 6), tuple(summary[key] for key in ("rated", "partlyRated", "turnsTooLargeToRate", "meanScore")))
 
     def test_likely_probes_stay_in_the_mean_and_are_reported_apart(self):
         summary = self.summarize([verdict("probe", 10), verdict("person", 5)],

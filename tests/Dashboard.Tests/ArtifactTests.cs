@@ -66,6 +66,8 @@ public sealed class ArtifactTests
     [Theory]
     [InlineData("Write-Host 'Pr\u00EAt'\nWrite-Host 'V\u00E9rifier l\u2019envoi'\n", "line 2: The string is missing the terminator: '.", "typographic quotes")]
     [InlineData("if ($true) {\n  Write-Host 'open'\n", "line 1: Missing closing '}'", null)]
+    [InlineData("$name = 'a'\nInvoke-Command { $using:name.ToString() }\n", "line 2: Expression is not allowed in a Using expression.", null)]
+    [InlineData("<#\nUsing the wrong quote broke this script.\n#>\nWrite-Host \"\nUsing it\n\"\nWrite-Host 'open\n", "line 7: The string is missing the terminator: '.", null)]
     public async Task PowerShellScriptsThatDoNotParseAreReturnedForCorrection(string content, string error, string? hint)
     {
         var tool = new ScriptTools(101).Create().Single();
@@ -82,7 +84,8 @@ public sealed class ArtifactTests
     [InlineData("#Requires -Modules Az.Accounts\nusing namespace System.Net\nparam([string]$Folder = '.')\n$path = (Get-Item -LiteralPath $Folder).FullName\nGet-AzVM | ForEach-Object { Write-Host \"V\u00E9rifier l\u2019envoi de $($_.Name)\" }\n")]
     [InlineData("class Finding : Synthetic.Module.Type { [string]$Name }\n")]
     [InlineData("#Requires -Modules Az.Accounts\nusing namespace System.Collections.Generic   # for List[T]\nusing namespace System.Text <# for StringBuilder #>\n\n[CmdletBinding(SupportsShouldProcess)]\nparam([string]$Name)\n$list = [List[string]]::new()\n")]
-    [InlineData("Invoke-Command -ComputerName $Name -ScriptBlock { $using:configuration }\nWrite-Host \"using module and configuration are words\"\n")]
+    [InlineData("Invoke-Command -ComputerName $Name -ScriptBlock { $using:configuration; \"$using:name $(${using:name})\"; Get-Item @using:arguments }\nWrite-Host \"using module and configuration are words\"\n")]
+    [InlineData("$note = \"| `Using reservations` | yes |\"\n")]
     public async Task PowerShellScriptsThatParsePass(string content) =>
         Assert.Empty(await PowerShellSyntax.CheckAsync(content, TimeSpan.FromSeconds(60), default) ?? throw new InvalidOperationException("The script was not checked."));
 
@@ -97,12 +100,25 @@ public sealed class ArtifactTests
     [InlineData("Write-Host ok; configuration Synthetic { Import-DscResource -ModuleName synthetic }")]
     [InlineData("[Synthetic()] Configuration Synthetic { Node localhost { } }")]
     [InlineData("if ($true) { & { configuration Synthetic { Import-DscResource -ModuleName synthetic } } }")]
+    [InlineData("configuration namespace Synthetic\n{}")]
+    [InlineData("using namespace System.Net\nWrite-Host $using:name\nusing `\n module ./synthetic.psm1")]
+    [InlineData("Write-Host 'open; \"$(using module ./synthetic.psm1)\"")]
     public void PowerShellNeverLoadsAnythingWhileParsing(string content)
     {
-        var parsed = Parser.ParseInput(PowerShellSyntax.Neutralize(content), out _, out _);
-        Assert.Empty(parsed.FindAll(node => node is ConfigurationDefinitionAst or UsingStatementAst { UsingStatementKind: not UsingStatementKind.Namespace }, true));
-        Assert.Equal(content.Length, PowerShellSyntax.Neutralize(content).Length);
+        string?[] parsed = [PowerShellSyntax.Neutralize(content), PowerShellSyntax.Checkable(content)];
+        foreach (var text in parsed.OfType<string>())
+        {
+            Assert.Empty(Parser.ParseInput(text, out _, out _)
+                .FindAll(node => node is ConfigurationDefinitionAst or UsingStatementAst { UsingStatementKind: not UsingStatementKind.Namespace }, true));
+            Assert.Equal(content.Length, text.Length);
+        }
     }
+
+    // PowerShell's rules for the $using: scope and "using namespace" only apply when it sees those words again.
+    [Theory]
+    [InlineData("using namespace System.Net; Using Namespace System.Text\n& { \"é $using:a $(${Using:b} + \"$using:c\")\"; Get-Item @using:d; $using:e[0] }\n")]
+    [InlineData("Invoke-Command { @\"\n$using:a and $($using:b)\n\"@ }\n")]
+    public void PowerShellSeesTheUsesThatLoadNothing(string content) => Assert.Equal(content, PowerShellSyntax.Checkable(content));
 
     // Without its module or resources such a script cannot be judged: these are invalid and would otherwise be reported.
     [Theory]
@@ -111,6 +127,7 @@ public sealed class ArtifactTests
     [InlineData("using namespace 'System.Text'\n[CmdletBinding()]\nparam([string]$Name)\n")]
     [InlineData("<# note #> using module ./synthetic.psm1\n[CmdletBinding()]\nparam([string]$Name)\n")]
     [InlineData("[DscLocalConfigurationManager()] configuration Synthetic { Node localhost { } }\n")]
+    [InlineData("# note\rusing module ./synthetic.psm1\r[CmdletBinding()]\rparam([string]$Name)\r")]
     public async Task PowerShellScriptsThatNeedAModuleToParseAreDeliveredUnchecked(string content) =>
         Assert.Null(await PowerShellSyntax.ErrorAsync(content, default));
 

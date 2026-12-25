@@ -29,7 +29,7 @@ internal static partial class PowerShellSyntax
     /// <summary>What stops the script from parsing, or null when it parses or could not be checked.</summary>
     internal static async Task<string?> ErrorAsync(string script, CancellationToken cancellationToken)
     {
-        var found = script.Length > MaxCharacters || NeedsLoading(script) ? null : await CheckAsync(script, Timeout, cancellationToken);
+        var found = script.Length > MaxCharacters ? null : await CheckAsync(script, Timeout, cancellationToken);
         Activity.Current?.SetTag("script.syntax", found is null ? "unchecked" : found.Length == 0 ? "valid" : "invalid");
         if (found is null or { Length: 0 }) return null;
         var lines = found.Take(MaxErrors).Select(error => $"line {error.Line}: {error.Message}");
@@ -40,7 +40,7 @@ internal static partial class PowerShellSyntax
         return $"The PowerShell script does not parse, so no file was created. {string.Join(" ", lines)}{more}{quotes} Correct the script and call GenerateScript again.";
     }
 
-    /// <summary>The worker's findings, or null when it did not finish. Cancelling the turn throws.</summary>
+    /// <summary>The worker's findings, or null when it did not finish or the script needs files to parse. Cancelling the turn throws.</summary>
     internal static async Task<Finding[]?> CheckAsync(string script, TimeSpan timeout, CancellationToken cancellationToken)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -108,7 +108,7 @@ internal static partial class PowerShellSyntax
     {
         using var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
         var script = input.ReadToEnd();
-        Finding[] found = [];
+        Finding[]? found = null;
         // The parser recurses, so it gets a large stack.
         var parser = new Thread(() => found = Parse(script), StackBytes);
         parser.Start();
@@ -117,9 +117,10 @@ internal static partial class PowerShellSyntax
         JsonSerializer.Serialize(output, found);
     }
 
-    private static Finding[] Parse(string script)
+    private static Finding[]? Parse(string script)
     {
-        Parser.ParseInput(Neutralize(script), out _, out var errors);
+        if (Checkable(script) is not { } text) return null;
+        Parser.ParseInput(text, out _, out var errors);
         // A class can use a type from a module that only the user's machine has.
         return [.. errors.Where(error => error.ErrorId != "TypeNotFound").Select(error => new Finding(error.Extent.StartLineNumber,
             Restore(error.Message.Split('\n')[0].TrimEnd())))];
@@ -127,32 +128,60 @@ internal static partial class PowerShellSyntax
 
     // While it only parses, PowerShell opens the file or module a "using module" or "using assembly" statement names and
     // loads the resources of a configuration block. Both keywords are misspelled wherever they stand, so no placement,
-    // comment or string form can hide one, and with the same length, so line numbers hold. "using namespace" loads
-    // nothing and stays. The comparison is the one PowerShell's keyword table uses.
-    private static readonly (string Keyword, string Neutral)[] Loading = [("using", "usinq"), ("configuration", "configuratioq")];
+    // comment or string form can hide one, and only in their last letter, so positions hold and a backtick before the
+    // word still means what it did (`U is a letter, `u starts a Unicode escape). The comparison is the one PowerShell's
+    // keyword table uses.
+    private const string Using = "using", NeutralUsing = "usinq", Configuration = "configuration", NeutralConfiguration = "configuratioq";
 
-    internal static string Neutralize(string script)
-    {
-        var text = new StringBuilder(script);
-        foreach (var (keyword, neutral) in Loading)
-            for (var at = script.IndexOf(keyword, StringComparison.OrdinalIgnoreCase); at >= 0; at = script.IndexOf(keyword, at + 1, StringComparison.OrdinalIgnoreCase))
-                if (!NamespaceName().IsMatch(script, at + keyword.Length)) text[at + keyword.Length - 1] = neutral[^1];
-        return text.ToString();
-    }
+    internal static string Neutralize(string script) =>
+        Respell(Respell(script, Using, NeutralUsing), Configuration, NeutralConfiguration);
 
     private static string Restore(string message) =>
-        Loading.Aggregate(message, (text, word) => text.Replace(word.Neutral, word.Keyword, StringComparison.OrdinalIgnoreCase));
+        Respell(Respell(message, NeutralUsing, Using), NeutralConfiguration, Configuration);
 
-    [GeneratedRegex(@"\G[ \t]+namespace[ \t]+[A-Za-z0-9_.]+[ \t]*(?=[;\r\n#]|<#|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex NamespaceName();
+    private static string Respell(string text, string word, string replacement)
+    {
+        var result = new StringBuilder(text);
+        for (var at = 0; (at = text.IndexOf(word, at, StringComparison.OrdinalIgnoreCase)) >= 0; at += word.Length)
+            result[at + word.Length - 1] = replacement[^1];
+        return result.ToString();
+    }
 
-    // A misspelled statement makes what follows it look wrong, so a script that starts one with those keywords is
-    // delivered unchecked instead of being rejected for it.
-    private static bool NeedsLoading(string script) =>
-        LoadingStatement().Matches(script).Any(match => match.Groups["using"] is not { Success: true } word || !NamespaceName().IsMatch(script, word.Index + word.Length));
+    /// <summary>
+    /// The script as it can be parsed without loading anything, or null when a statement needs its module or resources:
+    /// without them what follows looks wrong, so such a script is delivered unchecked instead of being rejected for it.
+    /// PowerShell's own tokens of the misspelled script tell statements from text, and give back the two uses that load
+    /// nothing and that its other rules depend on: "using namespace" and the $using: scope.
+    /// </summary>
+    internal static string? Checkable(string script)
+    {
+        var neutral = Neutralize(script);
+        var parsed = Parser.ParseInput(neutral, out var tokens, out _);
+        var text = new StringBuilder(neutral);
+        foreach (var command in parsed.FindAll(node => node is CommandAst { InvocationOperator: TokenKind.Unknown }, true).Cast<CommandAst>())
+        {
+            if (IsWord(command.CommandElements[0], NeutralConfiguration)) return null;
+            if (!IsWord(command.CommandElements[0], NeutralUsing)) continue;
+            if (command.CommandElements is not [_, var kind, StringConstantExpressionAst { StringConstantType: StringConstantType.BareWord }] || !IsWord(kind, "namespace")) return null;
+            GiveBack(command.Extent.StartOffset);
+        }
+        GiveBackScopes(tokens);
+        return text.ToString();
 
-    [GeneratedRegex(@"(?:^|[;}\]]|#>)[ \t]*(?:(?<using>using)(?=[ \t`<])|configuration[ \t]+['""]?[\w.$-]+['""]?\s*\{)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Multiline)]
-    private static partial Regex LoadingStatement();
+        static bool IsWord(CommandElementAst element, string word) =>
+            element is StringConstantExpressionAst { StringConstantType: StringConstantType.BareWord } name && name.Value.Equals(word, StringComparison.OrdinalIgnoreCase);
+
+        void GiveBack(int offset) => text[offset + Using.Length - 1] = script[offset + Using.Length - 1];
+
+        void GiveBackScopes(IEnumerable<Token> found)
+        {
+            foreach (var token in found)
+            {
+                if (token is VariableToken && token.Text.IndexOf(NeutralUsing + ":", StringComparison.OrdinalIgnoreCase) is var at and (1 or 2)) GiveBack(token.Extent.StartOffset + at);
+                else if (token is StringExpandableToken { NestedTokens: { } nested }) GiveBackScopes(nested);
+            }
+        }
+    }
 
     [GeneratedRegex("[\u2018-\u201E]")]
     private static partial Regex TypographicQuote();

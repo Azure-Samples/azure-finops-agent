@@ -1,3 +1,5 @@
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
@@ -15,17 +17,21 @@ internal sealed record KeptRows(List<string> Properties, IReadOnlyList<JsonNode?
     private const int MaxColumns = 50;
     private const int MaxSheets = 10;
 
+    // Cells hold the source's own characters: the default encoder writes é, & and ' as \u escapes.
+    private static readonly JsonSerializerOptions Plain = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
     /// <summary>
     /// Replaces every sheet's rowsFrom with the columns and rows kept under that name. Returns what to correct, or null,
-    /// and the numbers of the sheets whose source read was incomplete.
+    /// and the numbers of the sheets whose source read was incomplete. <paramref name="written"/> is the length of the
+    /// payload as the model wrote it, which counts towards the same limit as the rows filled in here.
     /// </summary>
-    internal static (string? Problem, List<int> Incomplete) Expand(JsonObject data)
+    internal static (string? Problem, List<int> Incomplete) Expand(JsonObject data, int written)
     {
         List<int> incomplete = [];
         if (data["sheets"] is not JsonArray sheets) return (null, incomplete);
         if (sheets.Count > MaxSheets) return ($"a report holds at most {MaxSheets} sheets.", incomplete);
         var planned = new List<(JsonObject Sheet, KeptRows Kept, List<(string Property, string Header)> Columns)>();
-        long rows = sheets.Sum(sheet => sheet is JsonObject item && item["rows"] is JsonArray written ? written.Count : 0), characters = 0;
+        long rows = sheets.Sum(sheet => sheet is JsonObject item && item["rows"] is JsonArray own ? own.Count : 0), characters = written;
         for (var index = 0; index < sheets.Count; index++)
         {
             if (sheets[index] is not JsonObject sheet || !sheet.ContainsKey("rowsFrom")) continue;
@@ -40,8 +46,8 @@ internal sealed record KeptRows(List<string> Properties, IReadOnlyList<JsonNode?
             if (columns.Count > MaxColumns) return ($"{where}: a sheet holds at most {MaxColumns} columns; name the ones to show in columns.", incomplete);
             rows += kept.Rows.Count;
             if (rows > MaxRows) return ($"{where} brings the report to {rows:N0} rows and it holds {MaxRows:N0}; filter or aggregate.", incomplete);
-            characters += columns.GroupBy(column => column.Property).Sum(column => column.Count() * kept.Size(column.Key));
-            if (characters > RowKeeper.MaxCharacters) return ($"{where} brings the report's rows over {RowKeeper.MaxCharacters / 1024 / 1024} MB; choose fewer columns or rows.", incomplete);
+            characters += columns.Sum(column => column.Header.Length + 3L) + columns.GroupBy(column => column.Property).Sum(column => column.Count() * kept.Size(column.Key));
+            if (characters > RowKeeper.MaxCharacters) return ($"{where} brings the report over {RowKeeper.MaxCharacters / 1024 / 1024} MB; choose fewer columns or rows.", incomplete);
             planned.Add((sheet, kept, columns));
             if (kept.Partial) incomplete.Add(index + 1);
         }
@@ -68,18 +74,24 @@ internal sealed record KeptRows(List<string> Properties, IReadOnlyList<JsonNode?
         static bool IsText(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out _);
     }
 
-    private long Size(string property) => Rows.Sum(row => (long)(Value(row, property)?.ToJsonString().Length ?? 4) + 1);
+    // What the property's cells take in the payload, where a nested value is a JSON string inside JSON.
+    private long Size(string property) => Rows.Sum(row => (long)(Value(row, property) switch
+    {
+        null => 4,
+        JsonValue value => value.ToJsonString(Plain).Length,
+        var nested => JsonSerializer.Serialize(nested.ToJsonString(Plain), Plain).Length,
+    }) + 1);
 
     private static JsonNode? Value(JsonNode? row, string property) => row is JsonObject item ? item[property] : property == "value" ? row : null;
 
     // A report cell holds one value, so a nested object or list becomes its JSON text.
     private static JsonNode? Cell(JsonNode? row, string property) =>
-        Value(row, property) is not { } value ? null : value is JsonValue ? value.DeepClone() : JsonValue.Create(value.ToJsonString());
+        Value(row, property) is not { } value ? null : value is JsonValue ? value.DeepClone() : JsonValue.Create(value.ToJsonString(Plain));
 }
 
 /// <summary>
-/// What one QueryAzure call kept: its rows by report name (the call's name, or name.list for each of several lists), and
-/// the model response (<paramref name="Round"/>) that made the call.
+/// What one QueryAzure call kept: its rows by report name (the call's name, or name.list for each list of an object, whose
+/// other fields are one row under the call's name), and the model response (<paramref name="Round"/>) that made the call.
 /// </summary>
 internal sealed record KeptResult(IReadOnlyDictionary<string, KeptRows> Lists, int Characters, int? Round);
 
@@ -169,10 +181,12 @@ internal sealed partial class RowKeeper
         {
             if (result is JsonArray items) Rows(_name).AddRange(items);
             else if (result is JsonObject views && views.Any(view => view.Value is JsonArray))
+            {
                 foreach (var (view, value) in views)
-                {
                     if (value is JsonArray list) Rows($"{_name}.{view}").AddRange(list);
-                }
+                var fields = views.Where(view => view.Value is not JsonArray).Select(view => KeyValuePair.Create(view.Key, view.Value?.DeepClone())).ToArray();
+                if (fields.Length > 0) Rows(_name).Add(new JsonObject(fields));
+            }
             else Rows(_name).Add(result);
         }
         if (rows.Values.Max(list => list.Count) is > KeptRows.MaxRows and var most)
