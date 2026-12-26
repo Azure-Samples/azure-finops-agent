@@ -85,6 +85,7 @@ public sealed class KeptRowsTests
     [InlineData("\"results\":{\"partial\":true}")]
     [InlineData("\"status\":\"inProgress\"")]
     [InlineData("\"sourceEvidence\":{\"outcome\":\"unknown\"}")]
+    [InlineData("\"results\":[{\"outcome\":\"succeeded\"},{\"outcome\":\"succeeded\",\"partial\":true}]")]
     public async Task ASourceThatSaysItIsIncompleteStaysPartialWhenItIsCropped(string mark)
     {
         using var turn = new ToolExecutionContext("kept", 101, default);

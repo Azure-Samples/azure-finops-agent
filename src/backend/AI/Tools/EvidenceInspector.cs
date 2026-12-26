@@ -73,7 +73,8 @@ internal static partial class EvidenceInspector
 
     /// <summary>
     /// Whether a response says that it is itself incomplete: in the host's notice about cut text, at its root or in an object
-    /// around its results. The items of a list are data, so a resource with a "complete" column says nothing about the read.
+    /// around its results, or for one of several sources listed there. The items of any other list are data, so a resource with
+    /// a "complete" column says nothing about the read.
     /// </summary>
     internal static bool SaysIncomplete(string response)
     {
@@ -93,7 +94,8 @@ internal static partial class EvidenceInspector
                 "complete" => property.Value.ValueKind == JsonValueKind.False,
                 "partial" => property.Value.ValueKind == JsonValueKind.True,
                 "status" or "outcome" => property.Value.ValueKind == JsonValueKind.String && IsUnfinished(property.Value.GetString()),
-                _ => HoldsCoverage(property.Name) && IsMarked(property.Value),
+                _ => HoldsCoverage(property.Name) && (IsMarked(property.Value)
+                    || property.Name != "rows" && property.Value.ValueKind == JsonValueKind.Array && property.Value.EnumerateArray().Any(IsMarked)),
             }));
     }
 

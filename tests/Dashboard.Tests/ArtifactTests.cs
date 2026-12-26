@@ -75,18 +75,10 @@ public sealed class ArtifactTests
     [InlineData("enum Tier { Basic; Standard }\nfunction New-Plan { param([ValidateSet([tier]::Basic)][string]$Tier) }\n", "line 2: Attribute argument must be a constant", null)]
     [InlineData("class Limits { static [int] $Max = 5 }\nfunction Get-Plan { param([ValidateRange(1, [Limits]::Max)][int]$Count) }\n", "line 2: Attribute argument must be a constant", null)]
     [InlineData("class Known { [Synthetic.Type] $Value }\nenum Environment : string { Dev; Prod }\n", "line 2: 'string' is not a valid underlying type for enums", null)]
-    [InlineData("class Known { [Synthetic.Type] $Value }\n[DscResource()] class Setting { [DscProperty(Key)] [string] $Key; [Setting] Get() { return $this } [bool] Test() { return $true } }\n", "line 2: The DSC resource 'Setting' is missing a Set method", null)]
-    // An unknown type excuses only the errors that knowing it would remove, not others beside it.
-    [InlineData("param([ValidateRange([Synthetic.Limits]::Low + $n, 5)][int]$Rank)\n", "line 1: Attribute argument must be a constant", null)]
-    [InlineData("param([ValidateRange([Synthetic.Limits]::Low, 5)][int]$Rank,\n[ValidateSet([Synthetic.Limits]::Names())][string]$Name)\n", "line 2: Attribute argument must be a constant", null)]
-    [InlineData("[DscResource()] class Setting { [DscProperty(Key)] [string] $Key; [DscProperty()] [Synthetic.Type] $Value; [Setting] Get() { return $this } [bool] Test() { return $true } }\n", "line 1: The DSC resource 'Setting' is missing a Set method", null)]
-    [InlineData("[DscResource()] class Setting { [DscProperty(Key)] [Synthetic.Attr()] [hashtable] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 1: Invalid key property", null)]
-    [InlineData("function One { class Base : Synthetic.Root { } }\nclass Base { }\n[DscResource()] class Setting : Base { [DscProperty()] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 3: The DSC resource 'Setting' must have at least one key property", null)]
-    [InlineData("class Item { }\n[DscResource()] class Setting { [DscProperty(Key = [Item[]])] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 2: The DSC resource 'Setting' must have at least one key property", null)]
-    [InlineData("[DscResource()] class Setting { [DscProperty(NotConfigurable = [Synthetic.Flags]::Yes)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 1: The DSC resource 'Setting' must have at least one key property", null)]
-    [InlineData("[DscResource()] class Setting { [DscProperty()] [Synthetic.Other(Key = [Synthetic.Flags]::Yes)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 1: The DSC resource 'Setting' must have at least one key property", null)]
-    [InlineData("class Base : Synthetic.Root { }\nfunction One { class Base { }\n[DscResource()] class Setting : Base { [DscProperty()] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } } }\n", "line 3: The DSC resource 'Setting' must have at least one key property", null)]
-    [InlineData("if ($true) { if ($true) { class Base : Synthetic.Root { } } }\nfunction One { class Base { }\n[DscResource()] class Setting : Base { [DscProperty()] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } } }\n", "line 3: The DSC resource 'Setting' must have at least one key property", null)]
+    [InlineData("enum Tier { Basic }\ndata Plan { @{ Tier = [Tier]'Basic' } }\n", "line 2: The type Tier is not allowed in RestrictedLanguage mode or a Data section.", null)]
+    // An unknown type excuses only an error in the text that uses it, not others beside it.
+    [InlineData("param([ValidateRange([Synthetic.Limits]::Low,\n$n)][int]$Rank)\n", "line 2: Attribute argument must be a constant", null)]
+    [InlineData("class Item { }\nfunction Get-Plan { param([ValidateSet([Item[]]::Length)][string]$Name) }\n", "line 2: Attribute argument must be a constant", null)]
     // PowerShell knows this type, whose name starts with a keyword the parser may not see.
     [InlineData("param([ValidateSet([System.Management.Automation.Language.ConfigurationDefinitionAst]::Name)] $Name)\n", "line 1: Attribute argument must be a constant or a script block.", null)]
     [InlineData("<#\nUsing the wrong quote broke this script.\n#>\nWrite-Host \"\nUsing it\n\"\nWrite-Host 'open\n", "line 7: The string is missing the terminator: '.", null)]
@@ -113,16 +105,12 @@ public sealed class ArtifactTests
     [InlineData("param([Parameter(ParameterSetName = [Synthetic.Sets]::One)][string]$Name)\nclass Finding { [ValidateRange([Synthetic.Limits]::Low, 5)][int]$Rank }\nenum Level : Synthetic.Number { Low }\n[DscResource()] class Setting : Synthetic.Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
     [InlineData("param([ValidateRange((\n[Synthetic.Limits]::Low -bor [Synthetic.Limits]::High), 5)][int]$Rank)\n")]
     [InlineData("class Shared : Synthetic.Base { }\n[DscResource()] class Setting : Shared { [Setting] Get() { return $this } }\n[DscResource()] class Rule { [DscProperty(Key)] [Synthetic.Kind] $Key; [Rule] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
-    [InlineData("[DscResource()] class Setting { [DscProperty(Key = [Synthetic.Flags]::Yes)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
-    [InlineData("[DscResource()] class Setting { [DscProperty(Key = [int][Synthetic.Mode]::Open)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
-    [InlineData("[DscResource()] class Setting { [DscProperty(Key = (-1 * [Synthetic.Mode]::Open))] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
-    [InlineData("[DscResource()] class Setting { [DscProperty(Key = [Synthetic.Mode])] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
-    [InlineData("function One { class Base { } }\nfunction Two { class Base { [DscProperty(Key = [Synthetic.Mode]::Open)] [string] $Key }\n[DscResource()] class Setting : Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } } }\n")]
+    [InlineData("param([ValidateSet([Synthetic.Tier]'Basic', [Synthetic.Tier]'Standard')][string]$Tier)\ndata Plan { @{ Tier = [Synthetic.Tier]'Basic'; Others = [Synthetic.Tier[]]('Basic', 'Standard') } }\n")]
     [InlineData("function One { enum Mode { Open } }\nfunction Two { param([ValidateRange([Mode]::Open, 5)][int]$Rank) }\n")]
-    [InlineData("function One { enum Mode { Open } }\n[DscResource()] class Setting { [DscProperty(Key = [Mode]::Open)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
-    [InlineData("class Base { [DscProperty(Key = [int][Synthetic.Mode]::Open)] [string] $Key }\n[DscResource()] class Setting : Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
-    [InlineData("class Base { }\nfunction One { class Base : Synthetic.Root { }\n[DscResource()] class Setting : Base { [Setting] Get() { return $this } } }\n")]
-    [InlineData("if ($true) { if ($true) { class Base { } } }\nfunction One { class Base : Synthetic.Root { }\n[DscResource()] class Setting : Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } } }\n")]
+    // The rules for a DSC resource class depend on its base classes and attributes, so they are never judged here.
+    [InlineData("[DscResource()] class Setting { [DscProperty(Key)] [Synthetic.Kind[]] $Key; [Setting] Get() { return $this } }\n")]
+    // The parser may not see either keyword, so it does not find these members of types it knows.
+    [InlineData("param([ValidateSet([System.Management.Automation.Language.TokenKind]::Using)] $Kind, [ValidateSet([System.Management.Automation.Language.TokenKind]::Configuration)] $Other)\nenum Kind { A = [System.Management.Automation.Language.TokenKind]::Using }\n")]
     [InlineData("class ConfigurationItem { [string] $Name; ConfigurationItem([string] $name) { $this.Name = $name } }\nfunction Get-Item1 { param([ConfigurationItem] $UsingItem) $configuration_1 = $UsingItem; $configuration_1 }\n")]
     public async Task PowerShellScriptsThatParsePass(string content) =>
         Assert.Empty(await PowerShellSyntax.CheckAsync(content, TimeSpan.FromSeconds(60), default) ?? throw new InvalidOperationException("The script was not checked."));
