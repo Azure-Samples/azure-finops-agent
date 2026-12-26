@@ -361,6 +361,16 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("""{"PreTaxCost":25,"ResourceId":"vm-a","PricingModel":"OnDemand","Currency":"EUR"}""", result);
     }
 
+    // The reservation question names no period. Reading last calendar month's cost left VMs that run today without a
+    // confirmed billing model, and the AI quality report rejected the answer (26 December 2026).
+    [Fact]
+    public void CurrentVmBillingIsReadFromTheLatestCharges()
+    {
+        Assert.Contains("When the question names no period, that is a Custom timePeriod of the last 30 completed UTC days, ending yesterday", Prompt);
+        Assert.Contains("never read an earlier calendar month instead", Prompt);
+        Assert.Contains("a running VM without a row in that period keeps its row and retail savings in the answer", Prompt);
+    }
+
     // The deployment gate failed a tag audit whose answer the judge accepted: its second call, in a round of its own,
     // was counted as a repeat of a result it already had (15 December 2026). Nothing told the model where a Resource
     // Graph response keeps its rows, so a query could not go out with the request.
