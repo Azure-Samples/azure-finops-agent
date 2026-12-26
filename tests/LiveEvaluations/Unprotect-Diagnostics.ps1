@@ -88,10 +88,10 @@ try {
     foreach ($document in $documents) {
         $diagnostics = $document.Json | ConvertFrom-Json
         if ($diagnostics.failure) { Write-Host "$($document.Source): suite failure: $($diagnostics.failure)" }
-        # Final failures, then the failed first run of every retried case (also when its second run passed).
+        # Final failures, then every earlier rejected run of a case that was asked again (also when it passed in the end).
         $runs = @(foreach ($row in $diagnostics.results) { [pscustomobject]@{ Row = $row; Run = 'final failure' } }) +
             @(foreach ($row in $diagnostics.firstRuns) {
-                [pscustomobject]@{ Row = $row; Run = if ($row.passedOnRetry) { 'first run; passed on retry' } else { 'first run; retry failed' } }
+                [pscustomobject]@{ Row = $row; Run = "run $($row.run); $(if ($row.passedOnRetry) { 'passed in the end' } else { 'failed in the end' })" }
             })
         foreach ($entry in $runs) {
             $row = $entry.Row

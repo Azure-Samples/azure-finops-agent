@@ -29,7 +29,8 @@ test slot selected by the `TEST_*` GitHub Actions variables in
 [feature.yml](.github/workflows/feature.yml). Infrastructure changes also trigger
 this workflow. The slot has its own URL, separate from production; the latest
 successful feature deployment owns that shared preview, not a new slot for every
-branch. The branch name is shown in the running app's top-right badge.
+branch. Update the branch from `main` before its last gate run: a merge that changes
+no file reuses that run's verdict instead of evaluating the same source again. The branch name is shown in the running app's top-right badge.
 
 The target slot must already exist. Its explicit subscription, resource group,
 app, slot resource ID and Azure-reported hostname are validated before writes.

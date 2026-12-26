@@ -49,10 +49,12 @@ env:
   RESOURCE_GROUP: ${{ vars.TEST_RESOURCE_GROUP }}
   VERIFY_URL: ${{ vars.TEST_VERIFY_URL }}
 
-# Never cancel the shared slot's non-atomic settings merge or image update.
+# Never cancel the shared slot's non-atomic settings merge or image update. Waiting runs queue: by default a newer run,
+# also of another branch, cancels the one waiting. The newest push still deploys last.
 concurrency:
   group: ${{ github.event_name == 'workflow_dispatch' && !inputs.deploy && 'test-slot-evaluation' || 'test-slot-deploy' }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   regressions:
@@ -65,6 +67,7 @@ jobs:
   live-evaluations:
     if: github.event_name != 'workflow_dispatch' || !inputs.preflight
     permissions:
+      actions: read
       contents: read
       id-token: write
     uses: ./.github/workflows/live-evaluations.yml

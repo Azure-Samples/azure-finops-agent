@@ -244,8 +244,9 @@ export function explain(scenario, row, publishAnswers = false) {
         toolWallMs: result?.timeline?.toolWallMs ?? null,
         modelMs: result?.timeline?.modelMs ?? null,
         throttleNotices: result?.throttle?.notices ?? 0,
-        attempts: result?.attempts ?? 1,
-        retriedAfter: result?.retriedAfter ?? null,
+        recorded: Boolean(row),
+        attempts: row?.attempts ?? 1,
+        retriedAfter: row?.retriedAfter ?? null,
         calls: ordered.map((tool) => ({
             name: [tool.name, tool.queryTrace?.source, tool.queryTrace?.repeat, tool.queryTrace?.phase].filter(Boolean).join(" · "),
             ok: tool.success === true, startMs: tool.startMs ?? null, durationMs: tool.executionMs ?? tool.durationMs ?? null,
@@ -267,7 +268,9 @@ export function explain(scenario, row, publishAnswers = false) {
 const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
 
 export function happenedSentence(info) {
-    if (!info.ran) return "It did not run: the suite ended before this scenario.";
+    if (!info.ran && !info.recorded) return "It did not run: the suite ended before this scenario.";
+    if (!info.ran)
+        return `It ended without a result: the run crashed or timed out${info.attempts > 1 ? `; ${retrySentence(info.retriedAfter, info.attempts)}` : ""}.`;
     const parts = [`Answered in ${seconds(info.durationMs)}`];
     if (Number.isFinite(info.firstTokenMs)) parts[0] += ` (first text after ${seconds(info.firstTokenMs)})`;
     const calls = info.calls.length;
@@ -278,16 +281,20 @@ export function happenedSentence(info) {
     if (Number.isFinite(info.toolWallMs) && Number.isFinite(info.modelMs))
         parts.push(`tools ran ${seconds(info.toolWallMs)}, the model ${seconds(info.modelMs)}`);
     if (info.throttleNotices) parts.push(`${plural(info.throttleNotices, "service throttle notice")}`);
-    if (info.attempts > 1) parts.push(retrySentence(info.retriedAfter));
+    if (info.attempts > 1) parts.push(retrySentence(info.retriedAfter, info.attempts));
     return parts.join("; ") + ".";
 }
 
-// A case runs twice only when its first run failed; the report keeps that first failure visible, so a case that needed
-// its retry reads as flaky rather than as a clean pass.
-export function retrySentence(first) {
-    if (first?.throttled) return "run twice: the first run was refused by a service throttle";
-    const reasons = (first?.findings ?? []).filter((code) => FINDINGS[code]).map((code) => FINDINGS[code].text.toLowerCase());
-    return `run twice: the first run failed${reasons.length ? ` (${reasons.join("; ")})` : ""}`;
+// A case runs again only when its first run was rejected; the report keeps the earlier rejections visible, so a case
+// that needed more runs reads as unstable rather than as a clean pass.
+export function retrySentence(earlier, attempts = 2) {
+    const times = attempts === 2 ? "run twice" : `run ${attempts} times`;
+    const rejections = earlier?.rejections ?? 1;
+    const several = rejections > 1;
+    if (earlier?.throttled)
+        return `${times}: ${several ? `${rejections} earlier runs were` : "the first run was"} refused by a service throttle`;
+    const reasons = (earlier?.findings ?? []).filter((code) => FINDINGS[code]).map((code) => FINDINGS[code].text.toLowerCase());
+    return `${times}: ${several ? `${rejections} earlier runs` : "the first run"} failed${reasons.length ? ` (${reasons.join("; ")})` : ""}`;
 }
 
 export function judgeSentence(info) {
@@ -469,8 +476,8 @@ export function renderLogLine({ index, total, scenario, row, color = false }) {
     const lines = [parts.join(" ")];
     if (status === "fail" || status === "known")
         lines.push(paint(status === "fail" ? "31" : "33", `           ↳ ${row.failures.join(" ")}`));
-    else if ((result?.attempts ?? 1) > 1)
-        lines.push(paint("33", `           ↻ passed on its second run; ${retrySentence(result?.retriedAfter)}`));
+    else if ((row.attempts ?? 1) > 1)
+        lines.push(paint("33", `           ↻ passed on its ${row.attempts === 2 ? "second run" : "later runs"}; ${retrySentence(row.retriedAfter, row.attempts)}`));
     return lines.join("\n");
 }
 
@@ -494,6 +501,10 @@ export function renderAnnotations(cases, results, context, maximum = 10, { failu
     }
     for (const item of board.items.filter((entry) => entry.status === "known").slice(0, maximum))
         lines.push(command("warning", `🟠 ${item.scenario.label ?? item.scenario.id}`, item.scenario.knownIssue));
+    // A pass that needed more runs does not block, but it is a defect worth tracing.
+    for (const item of board.items.filter((entry) => entry.status === "pass" && (entry.row?.attempts ?? 1) > 1).slice(0, maximum))
+        lines.push(command("warning", `🟡 Unstable: ${item.scenario.label ?? item.scenario.id}`,
+            retrySentence(item.row.retriedAfter, item.row.attempts)));
     if (!notice) return lines;
     lines.push(command(
         state.state === "fail" ? "error" : "notice",

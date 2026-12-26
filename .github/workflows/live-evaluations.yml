@@ -29,12 +29,15 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read # finds an evaluation that already accepted this exact source
   contents: read
   id-token: write
 
 concurrency:
   group: live-ai-evaluation-subscription
   cancel-in-progress: false
+  # By default a newly queued run cancels the one already waiting, so one branch's gate would turn another's red.
+  queue: max
 
 jobs:
   evaluate:
@@ -62,8 +65,6 @@ jobs:
       EVAL_DIAGNOSTICS_CERT: ${{ vars.EVAL_DIAGNOSTICS_CERT }}
       EVAL_OUTPUT_DIRECTORY: TestResults/live-evaluations
       EVAL_RUNNER_DLL: tests/LiveEvaluations/bin/Release/net11.0/LiveEvaluations.dll
-      # The gate requires every case, so the first failure already blocks deployment.
-      EVAL_FAIL_FAST: "true"
       FINOPS_PYTHON: /usr/bin/python3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -85,15 +86,26 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: 11.0.x
-
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
 
+      # A merge that changes no file is the candidate its branch already evaluated. Dispatching this workflow itself always
+      # evaluates; the steps below run only when no acceptance of this exact tree and configuration was found.
+      - name: Look for an accepted evaluation of this exact source and configuration
+        id: reuse
+        if: ${{ !contains(github.workflow_ref, '/live-evaluations.yml@') }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node tests/LiveEvaluations/accepted-evaluation.mjs find
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: steps.reuse.outputs.run == ''
+        with:
+          dotnet-version: 11.0.x
+
       - name: Azure evaluation login (read-only OIDC identity)
+        if: steps.reuse.outputs.run == ''
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_EVAL_CLIENT_ID }}
@@ -101,6 +113,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_EVAL_SUBSCRIPTION_ID }}
 
       - name: Install report helper prerequisites
+        if: steps.reuse.outputs.run == ''
         run: |
           # Azure's Ubuntu mirror carries the same signed archive; Canonical's own servers have gone unreachable from runners.
           for f in /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/*.sources; do
@@ -110,11 +123,30 @@ jobs:
           sudo -n apt-get -o Acquire::Retries=3 install -y --no-install-recommends python3-pandas python3-openpyxl
 
       - name: Build candidate evaluator and validate gate behavior
+        if: steps.reuse.outputs.run == ''
         run: |
           dotnet build tests/LiveEvaluations/LiveEvaluations.csproj --configuration Release --nologo
           node --test tests/LiveEvaluations/*.test.mjs
 
-      - name: Execute every live question and require unanimous acceptance
+      # Recorded before the first question, so an evaluation that fails, breaks or cannot report its verdict still overrules
+      # an older acceptance of the same source.
+      - name: Name the start of this evaluation after the exact source and configuration
+        id: started
+        if: steps.reuse.outputs.run == ''
+        run: node tests/LiveEvaluations/accepted-evaluation.mjs record started
+
+      - name: Record that this evaluation started
+        if: steps.reuse.outputs.run == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.started.outputs.name }}
+          path: TestResults/evaluation-record/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+      - name: Execute every live question and require every one to be accepted
+        if: steps.reuse.outputs.run == ''
         timeout-minutes: 300
         run: node tests/LiveEvaluations/suite.mjs
 
@@ -122,6 +154,22 @@ jobs:
         id: accepted
         if: success()
         run: node infra/scripts/feature-slot.mjs evaluation-output
+
+      # Only a full evaluation is recorded, so reusing an acceptance never extends its seven days.
+      - name: Name this acceptance after the exact source and configuration
+        id: acceptance
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
+        run: node tests/LiveEvaluations/accepted-evaluation.mjs record accepted
+
+      - name: Keep the acceptance for a later run of the same source
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.acceptance.outputs.name }}
+          path: TestResults/evaluation-record/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
 
       - name: Publish question-by-question results
         if: always()

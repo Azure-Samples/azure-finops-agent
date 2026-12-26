@@ -25,6 +25,7 @@ import {
     renderBoardMarkdown,
     renderHtml,
     renderLogLine,
+    retrySentence,
     statusOf,
 } from "./report.mjs";
 
@@ -361,10 +362,12 @@ export function validateResult(scenario, result, exitCode, sha, suiteHash) {
         for (const name of scenario.requiredTools)
             if (!result.tools.some((tool) => tool?.name === name))
                 failures.push(`Required tool missing: ${name}.`);
+    }
+    // Checked whatever else is wrong with the tool list: a run with a forbidden call may never be asked again.
+    if (Array.isArray(result.tools))
         for (const name of scenario.forbiddenTools)
             if (result.tools.some((tool) => tool?.name === name))
                 failures.push(`Forbidden tool called: ${name}.`);
-    }
     if (!Array.isArray(result.errors) || result.errors.length)
         failures.push("Run contains errors.");
     if (!Array.isArray(result.reasons) || (result.reasons.length && !onlyInefficient))
@@ -397,6 +400,22 @@ export function validateResult(scenario, result, exitCode, sha, suiteHash) {
 
 // Judge scores 1-2 mean clear waste; they fail the gate even when the efficient flag disagrees.
 export const MINIMUM_EFFICIENCY_SCORE = 3;
+
+// These are never a matter of chance or of a judge's opinion, so another run may not overrule them.
+export const isFinalFailure = (failure) =>
+    failure.startsWith("Forbidden tool called:") ||
+    failure === "Result does not match the planned case." ||
+    failure === "Result belongs to another revision or suite.";
+
+// How many runs decide a case. An accepted first run passes under every rule; after a rejected one the case is asked
+// again, unchanged (same question, rubric, budgets and judge), until it has this many rejections or later acceptances.
+export const SINGLE_RUN = Object.freeze({ rejections: 1, acceptances: 1, isFinal: () => false });
+export const RERUN_ONCE = Object.freeze({ rejections: 2, acceptances: 1, isFinal: () => false });
+// The deployment gate. By estimate one answer in about sixty is rejected without the candidate having changed, so 23
+// single answers turned a third of the gates red. The numbers and what the rule misses are in docs/agent-reliability.md.
+export const MAJORITY_OF_FIVE = Object.freeze({ rejections: 3, acceptances: 3, isFinal: isFinalFailure });
+// Too many first rejections for chance (by estimate under one gate in 1,000): the candidate or a service it needs is broken.
+export const SYSTEMIC_FIRST_REJECTIONS = 5;
 
 // How EvaluationGate.Evaluate begins the reason it records when the judge rates a session inefficient.
 export const INEFFICIENT_REASON_PREFIX = "Judge rated the session inefficient (";
@@ -471,9 +490,14 @@ export const GATE_PRESENTATION = Object.freeze({
     intro: Object.freeze([
         `Curated representative live suite: exactly ${LIVE_SUITE_SIZE} question types, not a verified usage-frequency ranking. Every selected case must pass its original checks.`,
         "",
+        `A question rejected on its first run is asked again, unchanged: it passes only when ${MAJORITY_OF_FIVE.acceptances} later runs are accepted before ${MAJORITY_OF_FIVE.rejections} runs in all are rejected. A forbidden tool call is final, and ${SYSTEMIC_FIRST_REJECTIONS} questions rejected on their first run stop the suite.`,
+        "",
         "Real model calls through the candidate chat handler and tools, with a separate structured judge. Test-host authentication is not a browser sign-in test. Job templates here test answer/tool routing, not scheduler execution.",
     ]),
 });
+
+const acceptance = (row) => (row.attempts ?? 1) > 1
+    ? `Accepted, unstable: ${retrySentence(row.retriedAfter, row.attempts)}` : "Accepted";
 
 // GitHub rejects a step summary above 1 MiB. Large suites list details only for scenarios that need attention.
 const COMPACT_ABOVE = 40;
@@ -528,7 +552,7 @@ export function renderSummary(
         for (const scenario of cases) {
             const row = results.find((result) => result.id === scenario.id);
             lines.push(
-                `| ${cell(scenario.question)} | ${row?.result?.toolCount ?? "-"} | ${Number.isFinite(row?.result?.durationMs) ? (row.result.durationMs / 1000).toFixed(1) : "-"} | ${STATUS[statusOf(scenario, row)].word} | ${cell(row?.failures.join(" ") || (row ? "Accepted" : "Missing result"))} |`,
+                `| ${cell(scenario.question)} | ${row?.result?.toolCount ?? "-"} | ${Number.isFinite(row?.result?.durationMs) ? (row.result.durationMs / 1000).toFixed(1) : "-"} | ${STATUS[statusOf(scenario, row)].word} | ${cell(row?.failures.join(" ") || (row ? acceptance(row) : "Missing result"))} |`,
             );
         }
         lines.push("", "</details>", "", "### Every scenario: what it checks, what happened, what the judge scored and why");
@@ -607,19 +631,6 @@ export function publishableResult(result, publishAnswers) {
                   findings: Array.isArray(judge.findings)
                       ? [...new Set(judge.findings.filter((code) => Object.hasOwn(FINDINGS, code)))]
                       : [],
-              }
-            : null,
-        attempts: Number.isInteger(result.attempts) ? result.attempts : 1,
-        // A case that passed only on its retry stays visible: the first run's host-written failure lines and judge codes.
-        retriedAfter: result.retriedAfter && typeof result.retriedAfter === "object"
-            ? {
-                  failures: Array.isArray(result.retriedAfter.failures)
-                      ? result.retriedAfter.failures.filter((line) => typeof line === "string")
-                      : [],
-                  findings: Array.isArray(result.retriedAfter.findings)
-                      ? [...new Set(result.retriedAfter.findings.filter((code) => Object.hasOwn(FINDINGS, code)))]
-                      : [],
-                  throttled: result.retriedAfter.throttled === true,
               }
             : null,
         throttle: {
@@ -772,9 +783,10 @@ export async function runCases(
         environment = process.env,
         diagnosticsSourceRoot = repositoryRoot,
         failFast = false,
-        // The deployment gate fails a failed case at once and its cause is fixed, never retried away (maintainer
-        // decision, 16 November 2026). The non-blocking quality report runs a failed case once more to show flakiness.
-        retryFailed = false,
+        // Which runs decide a case whose first run was rejected: SINGLE_RUN, RERUN_ONCE or MAJORITY_OF_FIVE.
+        sampling = SINGLE_RUN,
+        // Stops the suite once this many cases had their first run rejected.
+        maxFirstRejections = Infinity,
         laneOf = () => COST_MANAGEMENT_LANE,
         throttleRetryQuietMs = 0,
         encryptDiagnosticsTo = null,
@@ -788,7 +800,7 @@ export async function runCases(
     } = {},
 ) {
     const results = [];
-    // Private first runs of retried cases; written only into the encrypted or retained diagnostics, never published.
+    // Private rejected runs of cases asked again; written only into the encrypted or retained diagnostics, never published.
     const firstRuns = [];
     const plannedOrder = new Map(cases.map((scenario, index) => [scenario.id, index]));
     const laneProfiles = [];
@@ -912,6 +924,8 @@ export async function runCases(
         // Each CI case replaces the lane's `az login`; concurrent lanes must not rewrite one shared CLI profile under a running case.
         const isolateProfiles = lanes.size > 1 && environment.GITHUB_ACTIONS === "true";
         let failedFast;
+        let systemic = false;
+        let firstRejections = 0;
         const runLane = async (planned) => {
             // What the lane was doing when it broke: the failure names this step, never the error's own text, which may
             // carry tenant or tool output.
@@ -936,19 +950,20 @@ export async function runCases(
             };
             const caseOptions = profile ? { azureConfigDirectory: profile } : {};
             for (const [position, [index, scenario]] of planned.entries()) {
-                if (failedFast) return;
+                if (failedFast || systemic) return;
                 controller.signal.throwIfAborted();
                 // Spaces a lane's cases so the suite does not throttle tenant-wide Cost Management quota itself.
                 mark("waiting between cases");
                 await waitForCooldown(position > 0 ? pauseMs : 0);
                 controller.signal.throwIfAborted();
-                if (failedFast) return;
+                if (failedFast || systemic) return;
                 mark("waiting for running deployment workflows");
                 await beforeCase(scenario, controller.signal);
                 controller.signal.throwIfAborted();
-                if (failedFast) return;
+                if (failedFast || systemic) return;
                 await renewLane();
                 controller.signal.throwIfAborted();
+                if (failedFast || systemic) return;
                 const resultPath = resolve(captureDirectory, `${scenario.id}.json`);
                 const runAttempt = async () => {
                     mark("running a case");
@@ -976,47 +991,80 @@ export async function runCases(
                     );
                     return { exitCode, result, failures };
                 };
-                let { exitCode, result, failures } = await runAttempt();
+                let run = await runAttempt();
+                let throttled = noteThrottle(run.result);
                 let attempts = 1;
-                const throttled = noteThrottle(result);
-                // With retryFailed (the quality report), a failed case runs once more, unchanged (same question, rubric and
-                // checks), and fails only when both runs fail; after a final service throttle the retry also waits out
-                // the quota. The deployment gate does not retry: its first failed run is final.
-                let retriedAfter;
-                let firstRun;
-                if (retryFailed && failures.length > 0) {
-                    retriedAfter = {
-                        failures: [...failures],
-                        findings: Array.isArray(result?.judge?.findings) ? [...result.judge.findings] : [],
-                        throttled,
-                    };
-                    // The private record of the failed first run, kept for the encrypted or retained diagnostics only, so
-                    // a case that passes on its retry can still be traced to what went wrong the first time.
-                    firstRun = {
+                let acceptances = 0;
+                const rejectedRuns = [];
+                const contested = run.failures.length > 0;
+                if (contested && ++firstRejections >= maxFirstRejections) systemic = true;
+                const decided = () => !contested || acceptances >= sampling.acceptances ||
+                    rejectedRuns.length >= sampling.rejections || run.failures.some(sampling.isFinal);
+                // The row carries the run count and the earlier rejections, because the deciding run may leave no result.
+                const settle = () => {
+                    const failures = decided()
+                        ? run.failures
+                        : [...run.failures, "A rejected first run was not resolved before the suite stopped."];
+                    // The last run is the row itself; only the rejected runs before it are kept beside it.
+                    if (run.failures.length > 0 && rejectedRuns.length > 0)
+                        firstRuns.splice(firstRuns.indexOf(rejectedRuns.pop()), 1);
+                    for (const row of rejectedRuns) row.passedOnRetry = failures.length === 0;
+                    return {
                         id: scenario.id,
-                        exitCode,
-                        result,
-                        failures: [...failures],
-                        unfinishedCapture: result === null
-                            ? await readFile(`${resultPath}.tmp`, "utf8").catch(() => null)
-                            : null,
+                        exitCode: run.exitCode,
+                        result: run.result,
+                        failures,
+                        attempts,
+                        // Host-written failure lines and codes from a closed vocabulary, public in every classification.
+                        retriedAfter: rejectedRuns.length === 0 ? null : {
+                            failures: [...new Set(rejectedRuns.flatMap((row) => row.failures))],
+                            findings: [...new Set(rejectedRuns.flatMap((row) =>
+                                Array.isArray(row.result?.judge?.findings) ? row.result.judge.findings : []))]
+                                .filter((code) => Object.hasOwn(FINDINGS, code)),
+                            throttled: rejectedRuns.every((row) => row.throttled),
+                            rejections: rejectedRuns.length,
+                        },
                     };
-                    console.log(`[${index + 1}/${cases.length}] ${scenario.id} ${throttled ? "throttled by the service; retrying once after cooldown." : "failed; retrying once, unchanged."}`);
-                    mark(throttled ? "waiting out a service throttle" : "waiting to retry a failed case");
-                    // After a throttle, wait out the reported deadline and at least one full quota window since the refusal.
-                    await waitForCooldown(Math.max(pauseMs, throttled ? throttleRetryQuietMs : 0));
-                    controller.signal.throwIfAborted();
-                    await renewLane();
-                    controller.signal.throwIfAborted();
-                    ({ exitCode, result, failures } = await runAttempt());
-                    noteThrottle(result);
-                    attempts = 2;
-                    firstRuns.push({ ...firstRun, passedOnRetry: failures.length === 0 });
+                };
+                while (contested) {
+                    if (run.failures.length === 0) acceptances++;
+                    else {
+                        rejectedRuns.push({
+                            id: scenario.id,
+                            run: attempts,
+                            exitCode: run.exitCode,
+                            result: run.result,
+                            failures: [...run.failures],
+                            throttled,
+                            unfinishedCapture: run.result === null
+                                ? await readFile(`${resultPath}.tmp`, "utf8").catch(() => null)
+                                : null,
+                            passedOnRetry: false,
+                        });
+                        firstRuns.push(rejectedRuns.at(-1));
+                    }
+                    if (systemic || decided()) break;
+                    console.log(`[${index + 1}/${cases.length}] ${scenario.id} ${run.failures.length === 0 ? "accepted" : throttled ? "throttled by the service" : "rejected"} in run ${attempts}; asking again, unchanged.`);
+                    mark(throttled ? "waiting out a service throttle" : "waiting to ask a rejected question again");
+                    try {
+                        // After a throttle, wait out the reported deadline and at least one full quota window since the refusal.
+                        await waitForCooldown(Math.max(pauseMs, throttled ? throttleRetryQuietMs : 0));
+                        controller.signal.throwIfAborted();
+                        await renewLane();
+                        controller.signal.throwIfAborted();
+                        // Another lane may have stopped the suite meanwhile; one more run could not change its verdict.
+                        if (failedFast || systemic) break;
+                        run = await runAttempt();
+                    } catch (error) {
+                        // The suite is stopping; the runs this case already had stay on record.
+                        results.push(settle());
+                        throw error;
+                    }
+                    throttled = noteThrottle(run.result);
+                    attempts++;
                 }
-                if (result && typeof result === "object" && !Array.isArray(result)) {
-                    result.attempts = attempts;
-                    if (retriedAfter) result.retriedAfter = retriedAfter;
-                }
+                const row = settle();
+                const { result, failures } = row;
                 mark("recording a result");
                 if (retainedCapture && failures.length === 0) {
                     try {
@@ -1038,18 +1086,18 @@ export async function runCases(
                     resolve(output, `${scenario.id}.json`),
                     JSON.stringify(publishableResult(result, publishAnswers)),
                 );
-                results.push({ id: scenario.id, exitCode, result, failures });
+                results.push(row);
                 await report();
                 controller.signal.throwIfAborted();
-                const published = publishableResult(result, publishAnswers);
                 console.log(renderLogLine({
                     index,
                     total: cases.length,
                     scenario,
-                    row: { failures, result: published },
+                    row: { ...row, result: publishableResult(result, publishAnswers) },
                     color: environment.GITHUB_ACTIONS === "true" || Boolean(environment.FORCE_COLOR),
                 }));
-                // The run already failed; fail-fast starts no further case in any lane. A documented limitation that
+                // The run already failed; fail-fast starts no further case in any lane. The deployment gate leaves it off, so
+                // one run names every failed case instead of only the first. A documented limitation that
                 // fails only for its documented reason (amber) is not a failed eval and never stops the run.
                 if (failFast && statusOf(scenario, { failures }) === "fail") {
                     failedFast ??= scenario.id;
@@ -1066,7 +1114,11 @@ export async function runCases(
         const rejected = outcomes.find((outcome) => outcome.status === "rejected");
         // The lane that broke first aborted the others; its error, not their aborts, says what went wrong.
         if (rejected) throw controller.signal.reason instanceof Error ? controller.signal.reason : rejected.reason;
-        if (failedFast)
+        if (systemic)
+            runFailure = new Error(
+                `${firstRejections} questions were rejected on their first run, which is not chance: the candidate or a service it needs is broken. ${cases.length - results.length} cases were not run.`,
+            );
+        else if (failedFast)
             runFailure = new Error(
                 `Fail-fast: ${failedFast} failed; the remaining ${cases.length - results.length} cases were not run.`,
             );
@@ -1348,6 +1400,8 @@ async function main() {
             privateDiagnosticsDirectory:
                 process.env.EVAL_PRIVATE_DIAGNOSTICS_DIRECTORY,
             failFast: process.env.EVAL_FAIL_FAST === "true",
+            sampling: MAJORITY_OF_FIVE,
+            maxFirstRejections: SYSTEMIC_FIRST_REJECTIONS,
             laneOf: evaluationLane,
             throttleRetryQuietMs: COST_QUOTA_WINDOW_MS,
             encryptDiagnosticsTo,

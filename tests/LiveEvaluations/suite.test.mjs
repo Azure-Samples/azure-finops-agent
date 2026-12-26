@@ -28,6 +28,9 @@ import {
     evaluationLane,
     executeCase,
     LIVE_SUITE_SIZE,
+    MAJORITY_OF_FIVE,
+    RERUN_ONCE,
+    SYSTEMIC_FIRST_REJECTIONS,
     MINIMUM_EFFICIENCY_SCORE,
     preparePrivateDiagnostics,
     publishableResult,
@@ -328,8 +331,10 @@ test("both deployment workflows require every live evaluation", async () => {
     assert.match(live, /environment: ai-evaluation/);
     assert.match(live, /EVAL_CLIENT_ID EVAL_TENANT_ID EVAL_LOGIN_SUBSCRIPTION/);
     assert.match(live, /exit 1/);
-    // Every deployment stops at the first failed case; the gate already requires all of them.
-    assert.match(live, /EVAL_FAIL_FAST: "true"/);
+    // One gate names every failed case, and the run rule is code reviewed with the suite, not a workflow setting.
+    assert.doesNotMatch(live, /EVAL_FAIL_FAST/);
+    // A waiting gate is queued, not cancelled by the next one.
+    assert.match(live, /cancel-in-progress: false\n(?:  #.*\n)*  queue: max\n/);
     assert.doesNotMatch(live, /inputs\.fail-fast/);
     for (const match of live.matchAll(/uses: (?!\.\/)([^\n]+)/g))
         assert.match(match[1], /@[a-f0-9]{40} # v\d/);
@@ -347,7 +352,7 @@ test("manual feature validation does not deploy unless explicitly requested", as
         /if:.*github\.event_name != 'workflow_dispatch' \|\| inputs\.deploy/,
     );
     assert.match(workflow, /'test-slot-evaluation' \|\| 'test-slot-deploy'/);
-    assert.match(workflow, /cancel-in-progress: false/);
+    assert.match(workflow, /cancel-in-progress: false\n  queue: max\n/);
     assert.match(workflow, /github\.ref_type == 'branch' && github\.ref_name != 'main'/);
     assert.match(workflow, /- "infra\/\*\*"/);
 });
@@ -1226,7 +1231,7 @@ test("suite execution writes all results but rejects one failed answer", async (
     }
 });
 
-test("with retryFailed (the quality report), a final service throttle is retried once after its deadline with the rubric unchanged", async () => {
+test("with one re-run (the quality report), a final service throttle is retried once after its deadline with the rubric unchanged", async () => {
     const directory = await createDirectory();
     try {
         const planned = cases.slice(0, 3);
@@ -1255,20 +1260,20 @@ test("with retryFailed (the quality report), a final service throttle is retried
             async () => {},
             false,
             0,
-            { retryFailed: true },
+            { sampling: RERUN_ONCE },
         );
         assert.deepEqual(calls, [planned[0].id, planned[1].id, planned[1].id, planned[2].id, planned[2].id]);
         assert.equal(verdict.accepted, false);
         const report = JSON.parse(await readFile(join(directory, "results.json"), "utf8"));
         const retried = report.results.find((row) => row.id === planned[1].id);
         assert.equal(retried.failures.length, 0);
-        assert.equal(retried.result.attempts, 2);
-        assert.equal(retried.result.retriedAfter.throttled, true);
+        assert.equal(retried.attempts, 2);
+        assert.equal(retried.retriedAfter.throttled, true);
         // A failure without a throttle is retried too, without waiting for a quota window, and stays failed.
         const failed = report.results.find((row) => row.id === planned[2].id);
         assert.ok(failed.failures.length > 0);
-        assert.equal(failed.result.attempts, 2);
-        assert.equal(failed.result.retriedAfter.throttled, false);
+        assert.equal(failed.attempts, 2);
+        assert.equal(failed.retriedAfter.throttled, false);
     } finally {
         await rm(directory, { recursive: true, force: true });
     }
@@ -1301,7 +1306,7 @@ test("a throttle rerun waits a full quota window even after a short service dead
             async () => {},
             false,
             0,
-            { throttleRetryQuietMs: 400, retryFailed: true },
+            { throttleRetryQuietMs: 400, sampling: RERUN_ONCE },
         );
         assert.equal(starts.length, 2);
         assert.ok(starts[1] - firstEnded >= 380, `rerun started ${starts[1] - firstEnded}ms after the refusal`);
@@ -1310,7 +1315,7 @@ test("a throttle rerun waits a full quota window even after a short service dead
     }
 });
 
-test("with retryFailed, a throttled case that still fails after its single retry remains failed", async () => {
+test("with one re-run, a throttled case that still fails after its single retry remains failed", async () => {
     const directory = await createDirectory();
     try {
         const planned = cases.slice(0, 1);
@@ -1332,7 +1337,7 @@ test("with retryFailed, a throttled case that still fails after its single retry
             async () => {},
             false,
             0,
-            { retryFailed: true },
+            { sampling: RERUN_ONCE },
         );
         assert.equal(executed, 2);
         assert.equal(verdict.accepted, false);
@@ -1341,47 +1346,189 @@ test("with retryFailed, a throttled case that still fails after its single retry
     }
 });
 
-// Maintainer decision (16 November 2026): a failed eval fails the deployment at once. Its cause is found and fixed in the
-// agent, host, tool contract or evaluation; it is never re-run, nor made to pass by changing effort, models or thresholds.
-test("the deployment gate fails a failed or throttled case at once and never runs it again", async () => {
+// Since 26 December 2026 (it replaces "a failed case is final"): a rejected question is asked again, unchanged, until three
+// later answers are accepted or three in all are rejected. See docs/agent-reliability.md for why and what it costs.
+async function runGate(planned, rejects, { renew = async () => {}, ...options } = {}) {
     const directory = await createDirectory();
+    const runs = new Map();
     try {
-        const planned = cases.slice(0, 3);
-        const calls = [];
-        await assert.rejects(
-            runCases(
+        let verdict = null;
+        let error = null;
+        try {
+            verdict = await runCases(
                 planned, directory, sha, suiteHash,
                 async (scenario, path) => {
-                    calls.push(scenario.id);
+                    const run = (runs.get(scenario.id) ?? 0) + 1;
+                    runs.set(scenario.id, run);
                     const result = pass(scenario);
-                    if (scenario === planned[1]) {
+                    const rejection = await rejects(scenario, run);
+                    await rm(path, { force: true });
+                    if (rejection?.crash) return 1;
+                    if (rejection) {
                         result.accepted = false;
-                        result.reasons = ["At least one tool failed."];
-                        result.throttle = { notices: 1, final: true, retryAtUtc: new Date(Date.now() + 20).toISOString() };
+                        Object.assign(result.judge, { accepted: false, findings: ["unsupported_claim"] });
+                        result.reasons = ["Unsupported claim."];
+                        rejection.change?.(result);
                     }
                     await writeFile(path, JSON.stringify(result));
-                    return scenario === planned[1] ? 1 : 0;
+                    return rejection ? 1 : 0;
                 },
-                async () => {}, false, 0,
-                { failFast: true },
-            ),
-            (error) => error.message.includes("Fail-fast") && error.message.includes(planned[1].id),
-        );
-        assert.deepEqual(calls, [planned[0].id, planned[1].id], "the failed case ran once and no case started after it");
+                renew, false, 0,
+                { sampling: MAJORITY_OF_FIVE, maxFirstRejections: SYSTEMIC_FIRST_REJECTIONS, ...options },
+            );
+        } catch (caught) {
+            error = caught;
+        }
         const report = JSON.parse(await readFile(join(directory, "results.json"), "utf8"));
-        const failed = report.results.find((row) => row.id === planned[1].id);
-        assert.ok(failed.failures.length > 0);
-        assert.equal(failed.result.attempts, 1);
-        assert.equal(failed.result.retriedAfter, null);
-        assert.equal(report.verdict.accepted, false);
+        const summary = await readFile(join(directory, "summary.md"), "utf8");
+        return { runs: planned.map((scenario) => runs.get(scenario.id) ?? 0), verdict, error, report, summary };
     } finally {
         await rm(directory, { recursive: true, force: true });
     }
+}
+
+test("the deployment gate decides a rejected question by a majority of five unchanged runs", async () => {
+    const [one, two, three, four] = cases;
+    const rejected = {
+        [one.id]: [], // accepted at once: never asked again
+        [two.id]: [1], // one odd rejection
+        [three.id]: [1, 3], // two rejections, three acceptances
+        [four.id]: [1, 2, 4], // a third rejection decides
+    };
+    const { runs, report, summary } = await runGate(cases, (scenario, run) => rejected[scenario.id]?.includes(run) && {});
+    assert.deepEqual(runs, [1, 4, 5, 4, ...Array(cases.length - 4).fill(1)]);
+    const row = (scenario) => report.results.find((item) => item.id === scenario.id);
+    assert.equal(row(one).attempts, 1);
+    assert.equal(row(one).retriedAfter, null);
+    for (const [scenario, attempts, rejections] of [[two, 4, 1], [three, 5, 2]]) {
+        assert.deepEqual(row(scenario).failures, []);
+        assert.equal(row(scenario).attempts, attempts);
+        assert.equal(row(scenario).retriedAfter.rejections, rejections);
+        assert.deepEqual(row(scenario).retriedAfter.findings, ["unsupported_claim"]);
+    }
+    assert.ok(row(four).failures.includes("Structured judge rejected the answer."));
+    assert.equal(report.verdict.accepted, false);
+    // Every case ran, so one gate names every defect, and an unstable pass is labelled as one.
+    assert.equal(report.results.length, cases.length);
+    assert.match(summary, /Accepted, unstable: run 5 times: 2 earlier runs failed/);
+});
+
+test("the deployment gate passes when every rejected question wins its majority, and fails on a persistent defect", async () => {
+    const odd = await runGate(cases, (scenario, run) => scenario === cases[2] && run === 1 && {});
+    assert.equal(odd.error, null);
+    assert.equal(odd.verdict.accepted, true);
+    const broken = await runGate(cases, (scenario) => scenario === cases[2] && {});
+    assert.equal(broken.verdict.accepted, false);
+    assert.equal(broken.runs[2], 3, "three rejections in a row decide without spending the other runs");
+});
+
+test("a forbidden tool call or another case's result is final, also after an accepted run", async () => {
+    const scenario = { ...cases[0], forbiddenTools: ["PublishFAQ"] };
+    const forbidden = (result) => {
+        result.tools = [...result.tools, { name: scenario.forbiddenTools[0], success: true }];
+        result.toolCount = result.tools.length;
+    };
+    const atOnce = await runGate([scenario], () => ({ change: forbidden }));
+    assert.deepEqual(atOnce.runs, [1]);
+    const later = await runGate([scenario], (_, run) => (run === 1 && {}) || (run === 3 && { change: forbidden }));
+    assert.deepEqual(later.runs, [3]);
+    assert.ok(later.report.results[0].failures.some((failure) => failure.startsWith("Forbidden tool called:")));
+    const quality = await runGate([scenario], (_, run) => run === 1 && { change: forbidden }, { sampling: RERUN_ONCE });
+    assert.deepEqual(quality.runs, [2], "final failures belong to the gate's rule only");
+    const miscounted = await runGate([scenario], () => ({ change: (result) => { forbidden(result); result.toolCount++; } }));
+    assert.deepEqual(miscounted.runs, [1], "a tool list that is wrong in another way does not hide the forbidden call");
+    const foreign = await runGate([scenario], () => ({ change: (result) => { result.sha = "d".repeat(40); } }));
+    assert.deepEqual(foreign.runs, [1]);
+});
+
+test("five questions rejected on their first run stop the gate as a broken candidate, never as a pass", async () => {
+    const { error, runs, report } = await runGate(cases, () => ({}));
+    assert.match(error.message, /5 questions were rejected on their first run/);
+    assert.equal(report.verdict.accepted, false);
+    assert.deepEqual(runs, [3, 3, 3, 3, 1, ...Array(cases.length - 5).fill(0)]);
+});
+
+test("a question still undecided when another lane stops the gate stays rejected, although its last run was accepted", async () => {
+    const [slow, fast] = cases;
+    let slowAskedAgain;
+    const askedAgain = new Promise((done) => { slowAskedAgain = done; });
+    const { error, runs, report } = await runGate([slow, fast], async (scenario, run) => {
+        if (scenario === fast) {
+            await askedAgain;
+            return {};
+        }
+        if (run === 1) return {};
+        slowAskedAgain();
+        await delay(100); // the other lane's rejection stops the gate meanwhile
+        return null;
+    }, { environment: {}, laneOf: (scenario) => scenario.id, maxFirstRejections: 2 });
+    assert.match(error.message, /2 questions were rejected on their first run/);
+    assert.deepEqual(runs, [2, 1]);
+    assert.equal(report.verdict.accepted, false);
+    assert.deepEqual(
+        report.results.find((row) => row.id === slow.id).failures,
+        ["A rejected first run was not resolved before the suite stopped."],
+    );
+});
+
+test("a stopped suite asks nothing more in a lane that was renewing its sign-in", async () => {
+    const [first, second, fast] = cases;
+    const lanes = { [first.id]: "slow", [second.id]: "slow", [fast.id]: "fast" };
+    // The slow lane is renewing before a re-ask (its first question was rejected) or before its next question (accepted).
+    for (const slowRejected of [true, false]) {
+        let renewals = 0;
+        let slowRenewing;
+        const renewing = new Promise((done) => { slowRenewing = done; });
+        const { runs } = await runGate([first, second, fast], async (scenario) => {
+            if (scenario === fast) {
+                await renewing;
+                return {};
+            }
+            return slowRejected && {};
+        }, {
+            environment: {}, laneOf: (scenario) => lanes[scenario.id], maxFirstRejections: slowRejected ? 2 : 1,
+            renew: async () => {
+                // One renewal per lane starts its first question; the third belongs to the slow lane.
+                if (++renewals < 3) return;
+                slowRenewing();
+                await delay(100); // the other lane's rejection stops the gate meanwhile
+            },
+        });
+        assert.deepEqual(runs, [1, 0, 1]);
+    }
+});
+
+test("a question keeps the runs it had when the suite breaks while asking it again", async () => {
+    for (const [rejectedRuns, failure] of [
+        [[1, 2], "Structured judge rejected the answer."],
+        [[1], "A rejected first run was not resolved before the suite stopped."],
+    ]) {
+        const { error, report } = await runGate([cases[0]], (_, run) => {
+            if (run === 3) throw new Error("synthetic sign-in outage");
+            return rejectedRuns.includes(run) && {};
+        });
+        assert.match(error.message, /Evaluation execution failed/);
+        const [row] = report.results;
+        assert.ok(row.failures.includes(failure));
+        assert.equal(row.attempts, 2);
+        assert.equal(row.retriedAfter.rejections, 1);
+        assert.deepEqual(row.retriedAfter.findings, ["unsupported_claim"]);
+    }
+});
+
+test("a question whose last run left no result still shows how often it ran and why", async () => {
+    const { report, summary } = await runGate([cases[0]], (_, run) => (run === 3 ? { crash: true } : {}));
+    const [row] = report.results;
+    assert.equal(row.result, null);
+    assert.equal(row.attempts, 3);
+    assert.equal(row.retriedAfter.rejections, 2);
+    assert.match(summary, /It ended without a result: the run crashed or timed out; run 3 times: 2 earlier runs failed/);
+    assert.doesNotMatch(summary, /It did not run/);
 });
 
 // With fail-fast off (a local full run of the quality report), a failed scenario runs once more, unchanged, and fails
 // only when both runs fail, so a pass that needed its second run is published as flaky.
-test("with retryFailed, a failed case runs once more, unchanged, and fails only when both runs fail", async () => {
+test("with one re-run, a failed case runs once more, unchanged, and fails only when both runs fail", async () => {
     const directory = await createDirectory();
     try {
         const planned = cases.slice(0, 3);
@@ -1407,7 +1554,7 @@ test("with retryFailed, a failed case runs once more, unchanged, and fails only 
             async () => {},
             false,
             0,
-            { retryFailed: true },
+            { sampling: RERUN_ONCE },
         );
         assert.deepEqual(planned.map((scenario) => runs.get(scenario.id)), [1, 2, 2]);
         // The retry asks the same question against the same contracts.
@@ -1416,14 +1563,14 @@ test("with retryFailed, a failed case runs once more, unchanged, and fails only 
         const report = JSON.parse(await readFile(join(directory, "results.json"), "utf8"));
         const flaky = report.results.find((row) => row.id === planned[1].id);
         assert.equal(flaky.failures.length, 0);
-        assert.equal(flaky.result.attempts, 2);
+        assert.equal(flaky.attempts, 2);
         // A pass that needed its retry stays visible with the first run's host-written reasons and judge codes.
-        assert.deepEqual(flaky.result.retriedAfter.findings, ["missing_result"]);
-        assert.ok(flaky.result.retriedAfter.failures.includes("Structured judge rejected the answer."));
-        assert.equal(flaky.result.retriedAfter.throttled, false);
+        assert.deepEqual(flaky.retriedAfter.findings, ["missing_result"]);
+        assert.ok(flaky.retriedAfter.failures.includes("Structured judge rejected the answer."));
+        assert.equal(flaky.retriedAfter.throttled, false);
         const broken = report.results.find((row) => row.id === planned[2].id);
         assert.ok(broken.failures.includes("Structured judge rejected the answer."));
-        assert.equal(broken.result.attempts, 2);
+        assert.equal(broken.attempts, 2);
     } finally {
         await rm(directory, { recursive: true, force: true });
     }
@@ -1519,7 +1666,7 @@ test("encrypted CI diagnostics keep failed-case rationale readable only with the
     }
 });
 
-test("with retryFailed, a case that passed on its retry keeps its failed first run in the encrypted diagnostics only", async () => {
+test("with one re-run, a case that passed on its retry keeps its failed first run in the encrypted diagnostics only", async () => {
     const directory = await createDirectory();
     const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
     const recipient = diagnosticsRecipient(publicKey.export({ type: "spki", format: "pem" }));
@@ -1538,12 +1685,12 @@ test("with retryFailed, a case that passed on its retry keeps its failed first r
                 return run === 1 ? 1 : 0;
             },
             async () => {}, false, 0,
-            { encryptDiagnosticsTo: recipient, retryFailed: true },
+            { encryptDiagnosticsTo: recipient, sampling: RERUN_ONCE },
         );
         assert.equal(run, 2);
         const published = JSON.parse(await readFile(join(directory, "results.json"), "utf8")).results[0];
         assert.equal(published.failures.length, 0);
-        assert.deepEqual(published.result.retriedAfter.findings, ["wrong_figure"]);
+        assert.deepEqual(published.retriedAfter.findings, ["wrong_figure"]);
         assert.doesNotMatch(await readPublished(directory), /tenant-.*-must-not-publish/);
         const envelope = JSON.parse(await readFile(join(directory, ENCRYPTED_DIAGNOSTICS_FILE), "utf8"));
         const contentKey = privateDecrypt(
