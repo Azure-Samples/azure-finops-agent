@@ -26,17 +26,17 @@ export const ASKED_BY = Object.freeze({
     "Why don't costs match my invoice?": 2,
 });
 
-// Start-page cards answered from Microsoft documentation, where the web-search limitation applies.
+// Start-page cards answered from Microsoft documentation, where the web-search limitation applies. The invoice and
+// product comparison cards left this list on 26 December 2026, when their prompt rules ended most of those searches: a
+// rejected answer there now counts like any other.
 const DOCUMENTATION_LABELS = new Set([
     "How do I find all our AI agents?",
     "What does E7 add for AI agents?",
     "How do we audit what agents do?",
-    "Agent 365, Foundry or API Center?",
     "Can we allow only approved models?",
     "How do we budget and justify AI?",
     "Who is spending what on AI?",
     "Can we cap AI spending?",
-    "Why don't costs match my invoice?",
 ]);
 
 const COST_PATTERN = /cost|spend|budget|forecast|invoice|billing|price ?sheet|anomal|reservation|savings|egress|peering/i;
