@@ -1,5 +1,6 @@
 using System.ClientModel;
 using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
 
@@ -12,10 +13,11 @@ namespace AzureFinOps.Dashboard.AI.Runtime;
 /// died on the wire (the client's read timeout, or a dropped connection). The SDK retries HTTP 5xx and a request that
 /// timed out before its response started, but not a stream that already opened, and such a failure otherwise ends
 /// the whole turn without an answer after every tool round succeeded. A request that continues a response the
-/// service has not made visible yet is resent once too, after <see cref="PreviousResponseRetryDelay"/>. Sits below
+/// service has not made visible yet is resent once too, after <see cref="PreviousResponseRetryDelay"/>, and one the
+/// service refuses inside the stream for its rate limit is resent twice, after <see cref="RateLimitDelay"/>. Sits below
 /// Agent Framework's function invocation, so only the failed model request is sent again, never a tool.
 /// </summary>
-internal sealed class ModelStreamRetryChatClient(IChatClient inner, ILogger logger) : DelegatingChatClient(inner)
+internal sealed partial class ModelStreamRetryChatClient(IChatClient inner, ILogger logger, Func<TimeSpan, CancellationToken, Task>? delay = null) : DelegatingChatClient(inner)
 {
     /// <summary>Shown when a model stream stops twice in a row, or after the answer had started.</summary>
     internal const string StalledMessage = "The connection to the model stopped responding, so this answer stopped. Ask again.";
@@ -26,6 +28,25 @@ internal sealed class ModelStreamRetryChatClient(IChatClient inner, ILogger logg
     /// was answered 400 previous_response_not_found, for a response the service then listed as completed and stored.
     /// </summary>
     internal static readonly TimeSpan PreviousResponseRetryDelay = TimeSpan.FromSeconds(2);
+
+    // The SDK waits out an HTTP 429, but a busy deployment can also accept a request and report its limit as the stream's
+    // first event. That ended a 50-second answer whose every tool call had succeeded (local run, 26 December 2026).
+    private static readonly TimeSpan[] RateLimitWaits = [TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)];
+    private static readonly TimeSpan LongestRateLimitWait = TimeSpan.FromSeconds(60);
+
+    /// <summary>The wait before a rate-limited request is sent again: the longer of the one the service names and 10, then 30, seconds, at most a minute.</summary>
+    internal static TimeSpan RateLimitDelay(string? message, int resent)
+    {
+        var least = RateLimitWaits[resent];
+        var named = NamedWait().Match(message ?? "");
+        if (!named.Success || !double.TryParse(named.Groups["wait"].ValueSpan, System.Globalization.CultureInfo.InvariantCulture, out var value)) return least;
+        var seconds = Math.Min(named.Groups["unit"].Value.StartsWith("m", StringComparison.OrdinalIgnoreCase) ? value / 1000 : value, LongestRateLimitWait.TotalSeconds);
+        return seconds > least.TotalSeconds ? TimeSpan.FromSeconds(seconds) : least;
+    }
+
+    // "Please retry after 12 seconds." and "Please try again in 320ms."
+    [GeneratedRegex(@"(?:retry after|try again in)\s+(?<wait>\d+(?:\.\d+)?)\s*(?<unit>ms|milliseconds?|s\b|sec)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NamedWait();
 
     internal static bool IsPreviousResponseNotFound(Exception exception) =>
         exception is ClientResultException { Status: 400 or 404 } failure
@@ -57,7 +78,9 @@ internal sealed class ModelStreamRetryChatClient(IChatClient inner, ILogger logg
         IEnumerable<ChatMessage> messages, ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var request = messages as IReadOnlyList<ChatMessage> ?? messages.ToList();
-        for (var attempt = 1; ; attempt++)
+        var resent = false;
+        var limited = 0;
+        while (true)
         {
             var committed = false;
             var retry = false;
@@ -69,24 +92,32 @@ internal sealed class ModelStreamRetryChatClient(IChatClient inner, ILogger logg
                 {
                     if (!await stream.MoveNextAsync()) break;
                 }
-                catch (Exception exception) when (attempt == 1 && !committed && IsTransportFailure(exception, cancellationToken))
+                catch (Exception exception) when (!resent && !committed && IsTransportFailure(exception, cancellationToken))
                 {
                     logger.LogWarning("Model stream stopped ({Failure}) before any answer; sending the request once more", exception.GetType().Name);
-                    retry = true;
+                    retry = resent = true;
                     break;
                 }
-                catch (Exception exception) when (attempt == 1 && !committed && IsPreviousResponseNotFound(exception))
+                catch (Exception exception) when (!resent && !committed && IsPreviousResponseNotFound(exception))
                 {
                     logger.LogWarning("Model request continues a response the service could not find yet; sending it once more in {Seconds} s",
                         PreviousResponseRetryDelay.TotalSeconds);
-                    retry = true;
+                    retry = resent = true;
                     wait = PreviousResponseRetryDelay;
                     break;
                 }
                 var update = stream.Current;
-                if (attempt == 1 && !committed && update.Contents.OfType<ErrorContent>().FirstOrDefault(IsRetryable) is { } error)
+                if (!resent && !committed && update.Contents.OfType<ErrorContent>().FirstOrDefault(IsRetryable) is { } error)
                 {
                     logger.LogWarning("Model stream failed with {ErrorCode} before any answer; sending the request once more", error.ErrorCode);
+                    retry = resent = true;
+                    break;
+                }
+                if (limited < RateLimitWaits.Length && !committed
+                    && update.Contents.OfType<ErrorContent>().FirstOrDefault(each => ModelRunCompletion.IsRateLimit(each.ErrorCode, each.Message)) is { } limit)
+                {
+                    wait = RateLimitDelay(limit.Message, limited++);
+                    logger.LogWarning("The model's rate limit refused a request before any answer; sending it again in {Seconds} s", wait.TotalSeconds);
                     retry = true;
                     break;
                 }
@@ -94,7 +125,7 @@ internal sealed class ModelStreamRetryChatClient(IChatClient inner, ILogger logg
                 yield return update;
             }
             if (!retry) yield break;
-            if (wait > TimeSpan.Zero) await Task.Delay(wait, cancellationToken);
+            if (wait > TimeSpan.Zero) await (delay ?? Task.Delay)(wait, cancellationToken);
         }
     }
 }

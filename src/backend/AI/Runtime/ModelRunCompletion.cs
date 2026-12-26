@@ -13,9 +13,9 @@ namespace AzureFinOps.Dashboard.AI.Runtime;
 internal sealed class ModelRunCompletion
 {
     /// <summary>
-    /// Shown instead of a model rate-limit error. The SDK already retries HTTP 429 with backoff; a limit reported inside
-    /// the stream is not retried, and its message names the deployment and region and asks for quota only the operator
-    /// can request.
+    /// Shown instead of a model rate-limit error that outlasted its retries: the SDK's for HTTP 429 and
+    /// <see cref="ModelStreamRetryChatClient"/>'s for a limit reported inside the stream. The service's message names the
+    /// deployment and region and asks for quota only the operator can request.
     /// </summary>
     internal const string BusyMessage =
         "The AI model is busy right now (it reached its rate limit), so this answer was not completed. Wait a minute and ask again.";

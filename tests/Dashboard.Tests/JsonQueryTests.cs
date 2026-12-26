@@ -76,17 +76,50 @@ public sealed class JsonQueryTests
         Assert.Equal("2", Run("""[{"a":1},{"a":2}]""", "Max(x => x.a)"));
     }
 
-    // The benchmark rule's crop: each model's own lines under its own name, and an empty list where the page has none.
+    // The benchmark rule's crop: each model's own lines under its own name, an empty list where the page has none, and each
+    // family's first lines, which keep the score and date of a newer version that has no price row.
     [Fact]
     public void ALeaderboardCropKeepsEachModelsOwnLines()
     {
-        const string board = "1 | Model A 5.6 | 87.2 | 2026-12-21\n4 | Model B 6.3 | 80.9 | 2026-12-11\n9 | Model B 5.4 | 61.0 | 2026-04-01\n";
-        Assert.Equal("""{"a":["1 | Model A 5.6 | 87.2 | 2026-12-21"],"b":["4 | Model B 6.3 | 80.9 | 2026-12-11"],"c":[]}""",
+        const string board = "1 | Model A 5.6 | 87.2 | 2026-12-21\n2 | Model C 4.1 1214 | 64.6 | 2026-12-23\n4 | Model B 6.3 | 80.9 | 2026-12-11\n9 | Model B 5.4 | 61.0 | 2026-04-01\n";
+        Assert.Equal("""{"a":["1 | Model A 5.6 | 87.2 | 2026-12-21"],"b":["4 | Model B 6.3 | 80.9 | 2026-12-11"],"c":[],"newest_c":["2 | Model C 4.1 1214 | 64.6 | 2026-12-23"]}""",
             Run(board, """
                 new { a = lines.Where(l => l.ToLower().Contains("model a 5.6")).Take(8),
                       b = lines.Where(l => l.ToLower().Contains("model b 6.3")).Take(8),
-                      c = lines.Where(l => l.ToLower().Contains("model c 4")).Take(8) }
+                      c = lines.Where(l => l.ToLower().Contains("model c 4.1 1017")).Take(8),
+                      newest_c = lines.Where(l => l.ToLower().Contains("model c")).Take(8) }
                 """));
+    }
+
+    // Two local best-value answers lost a ")" in their last calculation (26 December 2026). The error blamed the first name
+    // ("No property or field 'a' exists ... read its members by key"), and one of them gave up on the figure.
+    [Theory]
+    [InlineData("new { a = Math.Round(1.0 / 4.0, 2), b = Math.Round(3.0 / 2.0, c = Math.Round(5.0 / 2.0, 2) }", "the ( at character 51 has no ) before the } at character 92: …(1.0 / 4.0, 2), b = Math.Round⟨here⟩(3.0 / 2.0, c = Math.Round(5.0…")]
+    [InlineData("new { a = 1, b = 2", "the { at character 5 has no }")]
+    [InlineData("new { a = (1.0 + 2.0)), b = 2 }", "the ) at character 22 closes nothing")]
+    [InlineData("new { a = \"(\", b = \"open }", "the \" at character 20 is never closed")]
+    public void AnUnbalancedQueryNamesItsBracket(string query, string expected)
+    {
+        var result = AzureQueryTools.Calculate(query, CancellationToken.None);
+        Assert.Contains(expected, result);
+        Assert.EndsWith("Correct the expression and send it again.", result);
+        Assert.Contains(expected, Assert.Throws<ArgumentException>(() => Run("""{"value":[{"a":1}]}""", query)).Message);
+    }
+
+    // Brackets and quotes inside text are not the query's own, so another mistake keeps its own message.
+    [Theory]
+    [InlineData("""new { a = ")", b = "it's (", c = nothing(1) }""")]
+    [InlineData("""new { a = "a \" (", c = nothing(1) }""")]
+    public void ABracketInsideTextIsNotUnbalanced(string query) => Assert.Null(JsonQuery.Unbalanced(query));
+
+    // Two local best-value answers said a maker's newer models had no Azure price although the query had kept only
+    // products named after its older brand. Testing the brand on both names also finds it under another product.
+    [Fact]
+    public void APriceQueryFindsABrandInTheProductOrTheMeterName()
+    {
+        const string prices = """{"Items":[{"productName":"Azure Llama Models","meterName":"4 Maverick Inp glbl Tokens"},{"productName":"FT Models","meterName":"Muse Glimmer Sample Gl 1M Tokens"},{"productName":"Azure Phi Models","meterName":"Phi 5 Inp glbl Tokens"}]}""";
+        Assert.Equal("""["4 Maverick Inp glbl Tokens","Muse Glimmer Sample Gl 1M Tokens"]""",
+            Run(prices, """Items.Where(x => (x.productName + " " + x.meterName).ToLower().Contains("llama") || (x.productName + " " + x.meterName).ToLower().Contains("muse")).Select(x => x.meterName)"""));
     }
 
     // 18 November 2026: an assessment read a TagKey grouping's r.CostCenter, which no row has, as null and reported the

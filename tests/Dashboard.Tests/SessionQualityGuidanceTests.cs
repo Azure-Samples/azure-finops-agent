@@ -450,7 +450,8 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("already satisfies any instruction to use the web for current information, prices or citations", withSearch);
         Assert.Contains("a price it returned this turn is already up to date", withSearch);
         Assert.Contains("so an answer built from them needs no web citation", withSearch);
-        Assert.Contains("A page microsoft_docs_fetch returned is already open, complete and citable", withSearch);
+        Assert.Contains("A page microsoft_docs_fetch returned is already open and citable, and complete unless it ends with a note that it was cut", withSearch);
+        Assert.Contains("only when a read failed, was cut or lacks a fact the user asked for, send one microsoft_docs_search for exactly that fact", withSearch);
         Assert.Contains("For such a question no web search, page open, site: search or verification call follows a Learn read", withSearch);
         Assert.Contains("web_search is never a calculator or unit converter (no \"calculator:\" queries)", withSearch);
         Assert.Contains("A question about the current or last billing period uses timeframe BillingMonthToDate or TheLastBillingMonth", Prompt);
@@ -479,11 +480,18 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("published model benchmarks and leaderboards (quality, speed, latency)", withSearch);
         Assert.Contains("Only when the user asks for model benchmarks, speed or latency, answer directly with no clarifying question", withSearch);
         Assert.Contains("one row per newest priced model of each requested family", withSearch);
-        Assert.Contains("Name newer benchmarked versions that have no Foundry price in one sentence below the table instead of adding rows", withSearch);
-        // None of 33 local answers gave the newest DeepSeek release's score, which the leaderboards list; the judge rejected
-        // the omission only sometimes, so the same answer passed or failed by chance (26 December 2026).
-        Assert.Contains("each with the score and date the read gives it", withSearch);
-        Assert.Contains("each score's own date, never a range", withSearch);
+        // Newer versions without an Azure price used to go in a sentence below the table and score dates in a grouped note.
+        // Both were rebuilt by hand: 6 of 15 local answers left the newest DeepSeek release's score out, and two gave a
+        // model another row's date (26 December 2026). Every score now sits in its model's own row with its date.
+        Assert.Contains("one table in which each model is one row: name, score, the score's own date (undated when the source gives none), input and output price per 1M tokens", withSearch);
+        Assert.Contains("one row for that version with its score and date and \"no Azure price\"", withSearch);
+        Assert.Contains("The text below the table repeats no row's date and lists no further models", withSearch);
+        Assert.DoesNotContain("instead of adding rows", withSearch);
+        // A crop returns only what it names, so it must also name the newest versions the price list lacks.
+        Assert.Contains("newest_<family> = <the first 8 lines naming any of that maker's brands>", withSearch);
+        // Two local answers said Meta's newer models had no Azure price after a query that kept only products named Llama.
+        Assert.Contains("one maker can sell several brands (Meta: Llama and Muse)", Prompt);
+        Assert.Contains("a tested brand without a Global Standard row has no Azure price, and an untested one is unchecked, never unpriced", Prompt);
         Assert.Contains("A Foundry model price, deployment-type, PTU, caching or cost-estimate question needs no web search", withSearch);
         Assert.Contains("never search the web or documentation to identify or name models, their availability or deployment types for a pricing question", Prompt);
         // A price answer once added "newer announced" models from release trackers that no returned evidence supported.
@@ -497,20 +505,24 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("never call either figure an older snapshot or a lagging copy of the other", Prompt);
         Assert.Contains("the Retail Prices API lists every priced model and deployment type except Claude's (see the Retail Prices API facts), and the answer names only the models it returned", withSearch);
         // A best-value pick named a winner by no stated measure, although a much cheaper scored model was in the table.
-        Assert.Contains("by score per USD of one blended per-1M price (3 input tokens to 1 output token unless the user gives a mix), computed in the query or combine that built the table", withSearch);
+        Assert.Contains("score per USD of one blended per-1M price (3 input tokens to 1 output token unless the user gives a mix), computed in the query or combine that built the table", withSearch);
+        // Two of 20 local answers showed a score of 34 but ranked it from an unrounded 34.15 (26 December 2026).
+        Assert.Contains("from each score exactly as its row shows it (a score the row rounds is rounded before the calculation", withSearch);
         // A best-value pick rested on a rate Anthropic applies only to prompts up to a token length; above it the ranking
         // changed, and the judge called the omitted condition material (quality report first run, 10 November 2026).
-        Assert.Contains("A rate that holds only under a condition the price source states (such as prompts up to a token length, above which a higher rate applies) is quoted with that condition", withSearch);
-        Assert.Contains("when the higher rate would change the ranking, the note names the pick that wins above it", withSearch);
+        Assert.Contains("any condition the price source states for a rate (such as prompts up to a token length, above which a higher rate applies)", withSearch);
+        // Asked for the winner above that length too, most of 24 local answers named one without reading the other models'
+        // rates there, and one was rejected for it (26 December 2026).
+        Assert.Contains("the pick is stated for prompts within it, and no winner is named beyond it, because the other models' rates there were not compared", withSearch);
         // The best-value eval scored 2 of 6 requested models from a web search's page view, which the user and the judge
         // never see, while the same leaderboard read as a page held scores for 5 of them and showed the sixth has none.
-        Assert.Contains("then read at most one results page it found, with QueryAzure GET and never through web search", withSearch);
+        Assert.Contains("Then read at most one results page it found, with QueryAzure GET and never through web search", withSearch);
         Assert.Contains("a web search's own page view is not shown and can be partial), and take every figure from that read", withSearch);
         // Crops that tested a lone "4" returned 80 and more mixed rows, and answers then copied a neighbouring row's date or
         // called a scored model unscored (3 of 15 local best-value runs, 26 December 2026).
         Assert.Contains("into one object with one property per priced model, each holding only that model's own lines", withSearch);
         Assert.Contains("because a single digit such as \"4\" is in almost every line of a ranked board", withSearch);
-        Assert.Contains("Copy each model's score and its date from its own property", withSearch);
+        Assert.Contains("Copy each row from that model's own property", withSearch);
         // The cap-AI-spending eval stated a GitHub budget limit from a page it had only opened through web search, which the
         // user and the judge never see, while the page it did read never mentioned it (quality report, 16 November 2026).
         Assert.Contains("A web search only finds pages: the pages it opens and its result snippets are not shown to the user", withSearch);
@@ -518,7 +530,9 @@ public sealed class SessionQualityGuidanceTests
         Assert.DoesNotContain("Cite every fact taken from a web search", withSearch);
         // A best-value answer quoted a benchmark at an effort Foundry does not offer for that model (session evaluation,
         // 16 November 2026).
-        Assert.Contains("at the highest reasoning effort the source lists for it among those Foundry offers for that model (when a read named them), named in the note", withSearch);
+        Assert.Contains("at the highest reasoning effort the source lists for it among those Foundry offers for that model (when a read named them)", withSearch);
+        // One of those answers then called a published score unavailable because its effort is not one Foundry offers.
+        Assert.Contains("when the source has scored the model only at another effort, the row keeps that score and this note names the effort", withSearch);
         // The next report's best-value answer left two models unscored although the page it read scored them: the price
         // list shortens a tier to its initials and the leaderboard adds a release date, so names never matched exactly.
         Assert.Contains("so match them by family and version number, not spelling", withSearch);
@@ -526,7 +540,7 @@ public sealed class SessionQualityGuidanceTests
         // A later answer read the source's chart page, whose text names models without their scores, and found 2 of 6;
         // its leaderboard page scores 5 of them in rows. It then searched again in a later round.
         Assert.Contains("Choose the leaderboard or table page on the benchmark publisher's own site, which lists every model it ranks in a row with its score, never an overview, chart or single-model page", withSearch);
-        Assert.Contains("make no second web search, because a requested model the publisher's leaderboard lists without a score has no published result there", withSearch);
+        Assert.Contains("Make no second web search, because a requested model the publisher's leaderboard lists without a score has no published result there", withSearch);
         // The quality report on 16 November 2026 failed the best-value eval twice: the leaderboard the search found
         // answered with a human-verification page, and the no-second-search rule left 10 of 11 scores unknown.
         Assert.Contains("Only when that read shows no scores at all (a human-verification, sign-in or empty page)", withSearch);

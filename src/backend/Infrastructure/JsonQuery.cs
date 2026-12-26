@@ -91,7 +91,11 @@ internal static partial class JsonQuery
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
         try
         {
-            var (lambda, parameter, absent) = ParseRepaired(shape, text, numeric);
+            LambdaExpression lambda;
+            ParameterExpression parameter;
+            List<string> absent;
+            try { (lambda, parameter, absent) = ParseRepaired(shape, text, numeric); }
+            catch (Exception error) when (Unbalanced(expression) is { } unbalanced) { throw new ArgumentException(unbalanced, error); }
             var instance = Materialize(root, shape);
             var budget = new Budget(cancellationToken);
             var body = new Hoist(parameter).Visit(new NullSafe().Visit(new Guard(budget).Visit(lambda.Body)))!;
@@ -350,6 +354,37 @@ internal static partial class JsonQuery
             $"Write {test} to keep those rows or !{test} to drop them, or remove the clause if it should not filter.";
     }
 
+    /// <summary>
+    /// The bracket or quote that keeps a query from parsing. <see cref="Projections"/> cannot rewrite an unclosed
+    /// <c>new { a = ... }</c>, so the parser otherwise blames its first name: "No property or field 'a' exists".
+    /// </summary>
+    internal static string? Unbalanced(string expression)
+    {
+        var open = new Stack<int>();
+        for (var at = 0; at < expression.Length; at++)
+        {
+            var character = expression[at];
+            if (character is '"' or '\'')
+            {
+                // One more quote changes where the literal ends only when it was never closed.
+                if (Literal(expression + character, at) > expression.Length) return $"the {character} at character {at + 1} is never closed: {Excerpt(expression, at)}";
+                at = Literal(expression, at) - 1;
+            }
+            else if (character is '(' or '{' or '[') open.Push(at);
+            else if (character is ')' or '}' or ']')
+            {
+                if (!open.Any(each => Closer(expression[each]) == character)) return $"the {character} at character {at + 1} closes nothing: {Excerpt(expression, at)}";
+                var start = open.Pop();
+                var opener = expression[start];
+                if (character != Closer(opener))
+                    return $"the {opener} at character {start + 1} has no {Closer(opener)} before the {character} at character {at + 1}: {Excerpt(expression, start)}";
+            }
+        }
+        return open.TryPop(out var last) ? $"the {expression[last]} at character {last + 1} has no {Closer(expression[last])}: {Excerpt(expression, last)}" : null;
+
+        static char Closer(char opener) => opener switch { '(' => ')', '{' => '}', _ => ']' };
+    }
+
     // ! followed by a call chain ending in a method call (or a parenthesized test), then == false or != true.
     [System.Text.RegularExpressions.GeneratedRegex(@"(?<![\w.)\]!=<>])!\s*(?<test>\((?:[^()]|\([^()]*\))*\)|[A-Za-z_]\w*(?:\s*\??\.\s*\w+)*\s*\((?:[^()]|\([^()]*\))*\)(?:\s*\??\.\s*\w+\s*\((?:[^()]|\([^()]*\))*\))*)\s*(?:==\s*(?<literal>false)|!=\s*(?<literal>true))\b", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex CancelledNegationPattern();
@@ -405,6 +440,19 @@ internal static partial class JsonQuery
     [System.Text.RegularExpressions.GeneratedRegex(@"\.(?<m>\w+)\s*(?:\?\?\s*[-+]?\d|[*/%-]|<=?|>=?|[!=]=\s*[-+]?\d)|(?:[*/%-]|<=?|(?<![=-])>=?)\s*\w+(?:\.\w+)*\.(?<m>\w+)\b(?!\s*\()|(?:Sum|Average|Min|Max)\(\s*\w+\s*=>\s*\w+(?:\.\w+)*\.(?<m>\w+)\s*\)|Math\.\w+\(\s*\(?\s*\w+(?:\.\w+)*\.(?<m>\w+)", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex NumericMembers();
 
+    // Index just after a string or char literal starting at index, or index when there is none.
+    private static int Literal(string text, int index)
+    {
+        if (text[index] is not ('"' or '\'')) return index;
+        var quote = text[index];
+        for (var at = index + 1; at < text.Length; at++)
+        {
+            if (text[at] == '\\') at++;
+            else if (text[at] == quote) return at + 1;
+        }
+        return text.Length;
+    }
+
     /// <summary>
     /// Dynamic LINQ spells projections <c>new (expr as name)</c>; C#'s <c>new { name = expr }</c> is accepted too. A C# cast
     /// to a numeric type, <c>(double?)null</c> or <c>(int)(x.a ?? 0)</c>, becomes Dynamic LINQ's <c>double?(null)</c> form.
@@ -445,19 +493,6 @@ internal static partial class JsonQuery
         return output.ToString();
 
         static bool IsWord(char character) => char.IsAsciiLetterOrDigit(character) || character == '_';
-
-        // Index just after a string or char literal starting at index, or index when there is none.
-        static int Literal(string text, int index)
-        {
-            if (text[index] is not ('"' or '\'')) return index;
-            var quote = text[index];
-            for (var at = index + 1; at < text.Length; at++)
-            {
-                if (text[at] == '\\') at++;
-                else if (text[at] == quote) return at + 1;
-            }
-            return text.Length;
-        }
 
         static int Close(string text, int open)
         {
