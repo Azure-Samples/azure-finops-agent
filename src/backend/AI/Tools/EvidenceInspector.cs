@@ -60,6 +60,9 @@ internal static partial class EvidenceInspector
             && records.ValueKind == JsonValueKind.Array
             && table.TryGetProperty("nextLink", out var next) && next.ValueKind == JsonValueKind.String
             && !string.IsNullOrWhiteSpace(next.GetString())) return true;
+        if (element.TryGetProperty("EnumerationResults", out var listing) && listing.ValueKind == JsonValueKind.Object
+            && listing.TryGetProperty("NextMarker", out var marker) && marker.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(marker.GetString())) return true;
         if (element.TryGetProperty("$skipToken", out var token) && token.ValueKind == JsonValueKind.String
             && !string.IsNullOrWhiteSpace(token.GetString())) return true;
         if (!element.TryGetProperty("resultTruncated", out var truncated)) return false;
@@ -84,7 +87,7 @@ internal static partial class EvidenceInspector
         try
         {
             using var document = JsonDocument.Parse(body);
-            return IsMarked(document.RootElement);
+            return IsRunning(document.RootElement) || IsMarked(document.RootElement);
         }
         catch (JsonException) { return false; }
 
@@ -98,6 +101,12 @@ internal static partial class EvidenceInspector
                     || property.Name != "rows" && property.Value.ValueKind == JsonValueKind.Array && property.Value.EnumerateArray().Any(IsMarked)),
             }));
     }
+
+    // An operation status URL answers 200 with the state at its root until the operation ends. Only the root is read:
+    // the same word in a row is the state of that resource.
+    private static bool IsRunning(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String
+        && status.GetString()!.ToUpperInvariant() is "INPROGRESS" or "RUNNING" or "ACCEPTED";
 
     private static bool IsUnfinished(string? state) =>
         state is "accepted" or "inProgress" or "dispatching" or "unknown" or "partial" or "ambiguous" or "missing";
@@ -157,6 +166,7 @@ internal static partial class EvidenceInspector
             // name in API data is not a failure.
             if (document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("isError", out var isError)
                 && isError.ValueKind == JsonValueKind.True) success = false;
+            if (IsRunning(document.RootElement)) partial = true;
             Visit(document.RootElement);
         }
         catch (JsonException)

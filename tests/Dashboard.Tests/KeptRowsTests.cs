@@ -84,6 +84,9 @@ public sealed class KeptRowsTests
     [Theory]
     [InlineData("\"results\":{\"partial\":true}")]
     [InlineData("\"status\":\"inProgress\"")]
+    [InlineData("\"status\":\"InProgress\"")]
+    [InlineData("\"status\":\"Running\"")]
+    [InlineData("\"EnumerationResults\":{\"NextMarker\":\"synthetic-marker\"}")]
     [InlineData("\"sourceEvidence\":{\"outcome\":\"unknown\"}")]
     [InlineData("\"results\":[{\"outcome\":\"succeeded\"},{\"outcome\":\"succeeded\",\"partial\":true}]")]
     public async Task ASourceThatSaysItIsIncompleteStaysPartialWhenItIsCropped(string mark)
@@ -107,6 +110,7 @@ public sealed class KeptRowsTests
     [InlineData("{\"totalRecords\":2,\"count\":2,\"data\":[{\"name\":\"vm-a\",\"complete\":false},{\"name\":\"vm-b\",\"complete\":true}],\"facets\":[],\"resultTruncated\":\"false\"}", "data")]
     [InlineData("{\"rows\":[{\"name\":\"vm-a\",\"partial\":true},{\"name\":\"vm-b\",\"status\":\"unknown\"}]}", "rows")]
     [InlineData("[{\"name\":\"vm-a\",\"status\":\"partial\"},{\"name\":\"vm-b\"}]", "it")]
+    [InlineData("{\"status\":\"Succeeded\",\"EnumerationResults\":{\"NextMarker\":\"\"},\"rows\":[{\"name\":\"vm-a\",\"status\":\"Running\"},{\"name\":\"vm-b\",\"status\":\"InProgress\"}]}", "rows")]
     [InlineData("{\"value\":[{\"name\":\"vm-a\",\"properties\":{\"complete\":false}},{\"name\":\"vm-b\"}]}", "value")]
     public async Task AColumnNamedLikeACoverageMarkDoesNotMarkTheRead(string body, string list)
     {
