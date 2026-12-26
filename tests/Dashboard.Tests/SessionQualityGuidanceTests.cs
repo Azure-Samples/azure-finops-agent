@@ -369,6 +369,8 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("When the question names no period, that is a Custom timePeriod of the last 30 completed UTC days, ending yesterday", Prompt);
         Assert.Contains("never read an earlier calendar month instead", Prompt);
         Assert.Contains("a running VM without a row in that period keeps its row and retail savings in the answer", Prompt);
+        Assert.Contains("when the cost read succeeded and is complete, that no compute charge was returned for it in that period", Prompt);
+        Assert.Contains("when the read was denied, failed or partial, or the offer has no Cost Management data, that limit instead", Prompt);
     }
 
     // The deployment gate failed a tag audit whose answer the judge accepted: its second call, in a round of its own,
