@@ -410,9 +410,9 @@ export const isFinalFailure = (failure) =>
 // How many runs decide a case. An accepted first run passes under every rule; after a rejected one the case is asked
 // again, unchanged (same question, rubric, budgets and judge), until it has this many rejections or later acceptances.
 export const SINGLE_RUN = Object.freeze({ rejections: 1, acceptances: 1, isFinal: () => false });
-export const RERUN_ONCE = Object.freeze({ rejections: 2, acceptances: 1, isFinal: () => false });
-// The deployment gate. By estimate one answer in about sixty is rejected without the candidate having changed, so 23
-// single answers turned a third of the gates red. The numbers and what the rule misses are in docs/agent-reliability.md.
+// The deployment gate and the AI quality report. By estimate one answer in about sixty is rejected without the candidate
+// having changed, so 23 single answers turned a third of the gates red. The numbers and what the rule misses are in
+// docs/agent-reliability.md.
 export const MAJORITY_OF_FIVE = Object.freeze({ rejections: 3, acceptances: 3, isFinal: isFinalFailure });
 // Too many first rejections for chance (by estimate under one gate in 1,000): the candidate or a service it needs is broken.
 export const SYSTEMIC_FIRST_REJECTIONS = 5;
@@ -783,7 +783,7 @@ export async function runCases(
         environment = process.env,
         diagnosticsSourceRoot = repositoryRoot,
         failFast = false,
-        // Which runs decide a case whose first run was rejected: SINGLE_RUN, RERUN_ONCE or MAJORITY_OF_FIVE.
+        // Which runs decide a case whose first run was rejected: SINGLE_RUN or MAJORITY_OF_FIVE.
         sampling = SINGLE_RUN,
         // Stops the suite once this many cases had their first run rejected.
         maxFirstRejections = Infinity,
@@ -795,7 +795,7 @@ export async function runCases(
         presentation = GATE_PRESENTATION,
         // Called once with the final results, for example to print GitHub annotations.
         onFinish = () => {},
-        // Awaited before every case starts, for example to wait while something more important is running.
+        // Awaited before every run of a case, for example to wait while something more important is running.
         beforeCase = async () => {},
     } = {},
 ) {
@@ -996,7 +996,10 @@ export async function runCases(
                 let attempts = 1;
                 let acceptances = 0;
                 const rejectedRuns = [];
-                const contested = run.failures.length > 0;
+                // A documented limitation that shows only for its documented reason (amber) is a known result, not a
+                // rejection: asking again would spend quota on what the report already says.
+                const isRejected = () => statusOf(scenario, run) === "fail";
+                const contested = isRejected();
                 if (contested && ++firstRejections >= maxFirstRejections) systemic = true;
                 const decided = () => !contested || acceptances >= sampling.acceptances ||
                     rejectedRuns.length >= sampling.rejections || run.failures.some(sampling.isFinal);
@@ -1006,9 +1009,9 @@ export async function runCases(
                         ? run.failures
                         : [...run.failures, "A rejected first run was not resolved before the suite stopped."];
                     // The last run is the row itself; only the rejected runs before it are kept beside it.
-                    if (run.failures.length > 0 && rejectedRuns.length > 0)
+                    if (isRejected() && rejectedRuns.length > 0)
                         firstRuns.splice(firstRuns.indexOf(rejectedRuns.pop()), 1);
-                    for (const row of rejectedRuns) row.passedOnRetry = failures.length === 0;
+                    for (const row of rejectedRuns) row.passedOnRetry = statusOf(scenario, { failures }) !== "fail";
                     return {
                         id: scenario.id,
                         exitCode: run.exitCode,
@@ -1027,7 +1030,7 @@ export async function runCases(
                     };
                 };
                 while (contested) {
-                    if (run.failures.length === 0) acceptances++;
+                    if (!isRejected()) acceptances++;
                     else {
                         rejectedRuns.push({
                             id: scenario.id,
@@ -1044,11 +1047,14 @@ export async function runCases(
                         firstRuns.push(rejectedRuns.at(-1));
                     }
                     if (systemic || decided()) break;
-                    console.log(`[${index + 1}/${cases.length}] ${scenario.id} ${run.failures.length === 0 ? "accepted" : throttled ? "throttled by the service" : "rejected"} in run ${attempts}; asking again, unchanged.`);
+                    console.log(`[${index + 1}/${cases.length}] ${scenario.id} ${!isRejected() ? "accepted" : throttled ? "throttled by the service" : "rejected"} in run ${attempts}; asking again, unchanged.`);
                     mark(throttled ? "waiting out a service throttle" : "waiting to ask a rejected question again");
                     try {
                         // After a throttle, wait out the reported deadline and at least one full quota window since the refusal.
                         await waitForCooldown(Math.max(pauseMs, throttled ? throttleRetryQuietMs : 0));
+                        controller.signal.throwIfAborted();
+                        mark("waiting for running deployment workflows");
+                        await beforeCase(scenario, controller.signal);
                         controller.signal.throwIfAborted();
                         await renewLane();
                         controller.signal.throwIfAborted();
@@ -1096,9 +1102,8 @@ export async function runCases(
                     row: { ...row, result: publishableResult(result, publishAnswers) },
                     color: environment.GITHUB_ACTIONS === "true" || Boolean(environment.FORCE_COLOR),
                 }));
-                // The run already failed; fail-fast starts no further case in any lane. The deployment gate leaves it off, so
-                // one run names every failed case instead of only the first. A documented limitation that
-                // fails only for its documented reason (amber) is not a failed eval and never stops the run.
+                // The run already failed; fail-fast starts no further case in any lane. CI leaves it off, so one run names
+                // every failed case instead of only the first. An amber result is not a failed eval and never stops the run.
                 if (failFast && statusOf(scenario, { failures }) === "fail") {
                     failedFast ??= scenario.id;
                     return;

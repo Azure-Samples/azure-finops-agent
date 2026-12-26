@@ -53,7 +53,7 @@ import {
 import {
     COST_MANAGEMENT_LANE,
     LIVE_SUITE_SIZE,
-    RERUN_ONCE,
+    MAJORITY_OF_FIVE,
     buildCatalog,
     buildSuite,
     publishableResult,
@@ -501,7 +501,7 @@ test("group selection and the quality bar are validated", () => {
     assert.match(presentationFor(buildCoreSuite(), 0.8, false).tierNote, /the 15 most important evals/);
 });
 
-test("with fail-fast off (EVAL_FAIL_FAST=false, a local full run), the extended run writes the board, the structured results and the dashboard, and runs every scenario", async () => {
+test("the extended run writes the board, the structured results and the dashboard, and runs every scenario", async () => {
     const directory = await createDirectory();
     try {
         const planned = extended.slice(0, 12);
@@ -512,7 +512,7 @@ test("with fail-fast off (EVAL_FAIL_FAST=false, a local full run), the extended 
             async (scenario, path) => {
                 executed.push(scenario.id);
                 const result = pass(scenario);
-                // A consistent defect in the second eval: it fails its run and its single retry.
+                // A consistent defect in the second eval: it fails every run.
                 const failing = scenario === planned[1];
                 if (failing) {
                     result.accepted = false;
@@ -527,14 +527,13 @@ test("with fail-fast off (EVAL_FAIL_FAST=false, a local full run), the extended 
             {
                 environment: {},
                 laneOf: extendedLane,
-                failFast: false,
-                sampling: RERUN_ONCE,
+                sampling: MAJORITY_OF_FIVE,
                 evaluate: (cases, rows, commit, hash) => evaluateQuality(cases, rows, commit, hash, { expected: extended, threshold: 0.5 }),
                 presentation: presentationFor(planned, 0.5, true),
                 onFinish: (rows, final) => { finished = { rows, final }; },
             },
         );
-        assert.equal(executed.length, 13, "one failure, run twice, does not stop the others");
+        assert.equal(executed.length, 14, "one failed eval, decided in three runs, does not stop the others");
         assert.equal(new Set(executed).size, 12);
         assert.equal(verdict.accepted, true);
         assert.equal(finished.rows.length, 12);
@@ -586,6 +585,57 @@ test("fail-fast never stops on a known limitation that failed only on inefficien
         assert.deepEqual(executed, planned.map((scenario) => scenario.id), "the amber eval did not stop the run");
         assert.equal(verdict.accepted, true);
         assert.equal(verdict.knownLimitations, 1);
+    } finally {
+        await rm(directory, { recursive: true, force: true });
+    }
+});
+
+// An amber result is what the documented limitation says will happen: asking again would only spend quota, and counting it
+// as a rejection would let documented limitations stop a stage as a broken candidate.
+test("a known limitation is not asked again, is not a first rejection, and counts as an acceptance after a real rejection", async () => {
+    const directory = await createDirectory();
+    try {
+        const [flagged, odd] = extended.filter((scenario) => scenario.knownIssue);
+        const planned = [flagged, odd, extended.find((scenario) => !scenario.knownIssue)];
+        const executed = [];
+        const waits = [];
+        let finished;
+        const verdict = await runCases(
+            planned, directory, sha, suiteHash,
+            async (scenario, path) => {
+                executed.push(scenario.id);
+                const run = executed.filter((id) => id === scenario.id).length;
+                const result = pass(scenario);
+                const wrong = scenario === odd && run === 1;
+                if (wrong) {
+                    Object.assign(result, { accepted: false, reasons: ["Unsupported claim."] });
+                    Object.assign(result.judge, { accepted: false, findings: ["unsupported_claim"] });
+                } else if (scenario.knownIssue) {
+                    Object.assign(result, { accepted: false, reasons: ["Judge rated the session inefficient (2/5): a web search after Learn answered."] });
+                    Object.assign(result.judge, { efficient: false, efficiencyScore: 2, avoidableCalls: 2 });
+                }
+                await writeFile(path, JSON.stringify(result));
+                return scenario.knownIssue ? 1 : 0;
+            },
+            async () => {}, true, 0,
+            {
+                environment: {},
+                sampling: MAJORITY_OF_FIVE,
+                maxFirstRejections: 2,
+                // A re-ask uses the same tenant quota as a first run, so it yields to a running deployment gate too.
+                beforeCase: async (scenario) => { waits.push(scenario.id); },
+                evaluate: (cases, rows, commit, hash) => evaluateQuality(cases, rows, commit, hash, { expected: extended, threshold: 1 }),
+                presentation: presentationFor(planned, 1, true),
+                onFinish: (rows) => { finished = rows; },
+            },
+        );
+        assert.deepEqual(executed, [flagged.id, ...Array(4).fill(odd.id), planned[2].id]);
+        assert.deepEqual(waits, executed, "every run, not only each eval's first, waits for deployment gates");
+        assert.equal(verdict.accepted, true);
+        assert.equal(verdict.knownLimitations, 2);
+        const row = finished.find((item) => item.id === odd.id);
+        assert.equal(row.attempts, 4);
+        assert.equal(row.retriedAfter.rejections, 1);
     } finally {
         await rm(directory, { recursive: true, force: true });
     }
@@ -748,7 +798,7 @@ test("the quality workflow never gates a deployment and follows the repository's
     assert.match(quality, /run: node tests\/LiveEvaluations\/quality\.mjs --merge TestResults\/stages TestResults\/jobs\.json/);
     assert.match(quality, /if: always\(\)/);
     assert.match(quality, /group: ai-quality-report/);
-    assert.match(quality, /cancel-in-progress: false/);
+    assert.match(quality, /cancel-in-progress: false\n(?:  #.*\n)*  queue: max\n/);
     assert.match(quality, /Wait for running deployment gates/);
     assert.doesNotMatch(quality, /EVAL_FAIL_FAST/);
     for (const match of quality.matchAll(/uses: (?!\.\/)([^\n]+)/g))
@@ -782,15 +832,16 @@ test("the report is one pipeline: a plan, one job per stage of the core evals, a
         assert.match(stage, new RegExp(`if: contains\\(fromJSON\\(needs\\.plan\\.outputs\\.stages\\), '${group}'\\)`));
         assert.match(stage, /environment: ai-evaluation/);
         assert.match(stage, index === 0
-            ? /permissions: &stage-permissions\n      contents: read\n      id-token: write\n      actions: write\n/
+            ? /permissions: &stage-permissions\n      contents: read\n      id-token: write\n      actions: read\n/
             : /permissions: \*stage-permissions\n/);
         assert.match(stage, index === 0 ? /env: &stage-env/ : /env: \*stage-env\n/);
         assert.match(stage, index === 0 ? /steps: &stage-steps/ : /steps: \*stage-steps\n/);
     }
     const first = job(stages[0]);
     assert.match(first, /EVAL_STAGE: \$\{\{ github\.job \}\}/);
-    // A failed eval stops the whole report: after keeping its results, the stage cancels the run, so the other stages stop.
-    assert.match(first, /- name: Retain this stage's results for the scoreboard[\s\S]*?- name: Stop the other stages after a failed eval\n        if: failure\(\)\n        run: gh run cancel "\$GITHUB_RUN_ID" --repo "\$GITHUB_REPOSITORY"\n/);
+    // A failed eval stops nothing else: every stage reports all its evals, and no report shows as cancelled.
+    assert.match(first, /- name: Retain this stage's results for the scoreboard/);
+    assert.doesNotMatch(quality, /gh run cancel|actions: write/);
     // A dispatched run can compare another reasoning effort; every other trigger keeps the variable the gate deploys.
     assert.match(quality, /^      reasoning_effort:\n(?:        .+\n)*?        options: \[default, low, medium, high, xhigh\]\n        default: default$/m);
     assert.match(first, /EVAL_REASONING_EFFORT: \$\{\{ \(inputs\.reasoning_effort != 'default' && inputs\.reasoning_effort\) \|\| vars\.EVAL_REASONING_EFFORT \|\| 'medium' \}\}/);
