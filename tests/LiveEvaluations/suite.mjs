@@ -897,7 +897,7 @@ export async function runCases(
     try {
         await report();
         let cooldownUntil = 0;
-        const waitForCooldown = async (minimumMs) => {
+        const waitForCooldown = async (minimumMs, signal = controller.signal) => {
             // Honour the service's retry deadline so the next attempt does not start inside a Cost Management cooldown.
             const remaining = Math.min(
                 Math.max(cooldownUntil - Date.now() + THROTTLE_MARGIN_MS, 0),
@@ -907,7 +907,7 @@ export async function runCases(
             if (waitMs > 0) {
                 if (remaining > minimumMs)
                     console.log(`Waiting ${Math.ceil(waitMs / 1000)}s for a reported service cooldown.`);
-                await delay(waitMs, undefined, { signal: controller.signal });
+                await delay(waitMs, undefined, { signal });
             }
         };
         const noteThrottle = (result) => {
@@ -925,6 +925,21 @@ export async function runCases(
         const isolateProfiles = lanes.size > 1 && environment.GITHUB_ACTIONS === "true";
         let failedFast;
         let systemic = false;
+        // Aborted once no lane may start another run. It ends the waits between runs; a run in progress finishes.
+        const halted = new AbortController();
+        const betweenRuns = AbortSignal.any([controller.signal, halted.signal]);
+        // Resolves to false when the suite stopped starting runs, before or during the wait.
+        const waited = async (wait) => {
+            if (!halted.signal.aborted) {
+                try {
+                    await wait(betweenRuns);
+                } catch (error) {
+                    if (controller.signal.aborted || !halted.signal.aborted) throw error;
+                }
+            }
+            controller.signal.throwIfAborted();
+            return !halted.signal.aborted;
+        };
         let firstRejections = 0;
         const runLane = async (planned) => {
             // What the lane was doing when it broke: the failure names this step, never the error's own text, which may
@@ -950,20 +965,12 @@ export async function runCases(
             };
             const caseOptions = profile ? { azureConfigDirectory: profile } : {};
             for (const [position, [index, scenario]] of planned.entries()) {
-                if (failedFast || systemic) return;
-                controller.signal.throwIfAborted();
                 // Spaces a lane's cases so the suite does not throttle tenant-wide Cost Management quota itself.
                 mark("waiting between cases");
-                await waitForCooldown(position > 0 ? pauseMs : 0);
-                controller.signal.throwIfAborted();
-                if (failedFast || systemic) return;
+                if (!await waited((signal) => waitForCooldown(position > 0 ? pauseMs : 0, signal))) return;
                 mark("waiting for running deployment workflows");
-                await beforeCase(scenario, controller.signal);
-                controller.signal.throwIfAborted();
-                if (failedFast || systemic) return;
-                await renewLane();
-                controller.signal.throwIfAborted();
-                if (failedFast || systemic) return;
+                if (!await waited((signal) => beforeCase(scenario, signal))) return;
+                if (!await waited(renewLane)) return;
                 const resultPath = resolve(captureDirectory, `${scenario.id}.json`);
                 const runAttempt = async () => {
                     mark("running a case");
@@ -994,17 +1001,26 @@ export async function runCases(
                 let run = await runAttempt();
                 let throttled = noteThrottle(run.result);
                 let attempts = 1;
-                let acceptances = 0;
+                const acceptedRuns = [];
                 const rejectedRuns = [];
                 // A documented limitation that shows only for its documented reason (amber) is a known result, not a
                 // rejection: asking again would spend quota on what the report already says.
                 const isRejected = () => statusOf(scenario, run) === "fail";
                 const contested = isRejected();
-                if (contested && ++firstRejections >= maxFirstRejections) systemic = true;
-                const decided = () => !contested || acceptances >= sampling.acceptances ||
+                if (contested && ++firstRejections >= maxFirstRejections) {
+                    systemic = true;
+                    halted.abort();
+                }
+                const decided = () => !contested || acceptedRuns.length >= sampling.acceptances ||
                     rejectedRuns.length >= sampling.rejections || run.failures.some(sampling.isFinal);
                 // The row carries the run count and the earlier rejections, because the deciding run may leave no result.
                 const settle = () => {
+                    // Green or amber is what most accepted runs were, never what the last one happened to be.
+                    if (decided() && !isRejected() && acceptedRuns.length > 0) {
+                        const clean = acceptedRuns.filter((accepted) => accepted.failures.length === 0);
+                        const limited = acceptedRuns.filter((accepted) => accepted.failures.length > 0);
+                        run = (clean.length >= limited.length ? clean : limited).at(-1);
+                    }
                     const failures = decided()
                         ? run.failures
                         : [...run.failures, "A rejected first run was not resolved before the suite stopped."];
@@ -1030,7 +1046,7 @@ export async function runCases(
                     };
                 };
                 while (contested) {
-                    if (!isRejected()) acceptances++;
+                    if (!isRejected()) acceptedRuns.push(run);
                     else {
                         rejectedRuns.push({
                             id: scenario.id,
@@ -1050,16 +1066,13 @@ export async function runCases(
                     console.log(`[${index + 1}/${cases.length}] ${scenario.id} ${!isRejected() ? "accepted" : throttled ? "throttled by the service" : "rejected"} in run ${attempts}; asking again, unchanged.`);
                     mark(throttled ? "waiting out a service throttle" : "waiting to ask a rejected question again");
                     try {
+                        // Another lane may stop the suite during these waits; one more run could not change its verdict.
                         // After a throttle, wait out the reported deadline and at least one full quota window since the refusal.
-                        await waitForCooldown(Math.max(pauseMs, throttled ? throttleRetryQuietMs : 0));
-                        controller.signal.throwIfAborted();
+                        const quietMs = Math.max(pauseMs, throttled ? throttleRetryQuietMs : 0);
+                        if (!await waited((signal) => waitForCooldown(quietMs, signal))) break;
                         mark("waiting for running deployment workflows");
-                        await beforeCase(scenario, controller.signal);
-                        controller.signal.throwIfAborted();
-                        await renewLane();
-                        controller.signal.throwIfAborted();
-                        // Another lane may have stopped the suite meanwhile; one more run could not change its verdict.
-                        if (failedFast || systemic) break;
+                        if (!await waited((signal) => beforeCase(scenario, signal))) break;
+                        if (!await waited(renewLane)) break;
                         run = await runAttempt();
                     } catch (error) {
                         // The suite is stopping; the runs this case already had stay on record.
@@ -1106,6 +1119,7 @@ export async function runCases(
                 // every failed case instead of only the first. An amber result is not a failed eval and never stops the run.
                 if (failFast && statusOf(scenario, { failures }) === "fail") {
                     failedFast ??= scenario.id;
+                    halted.abort();
                     return;
                 }
             }

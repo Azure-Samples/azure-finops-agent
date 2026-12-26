@@ -83,26 +83,32 @@ jobs:
         run: node tests/LiveEvaluations/quality.mjs --plan >> "$GITHUB_OUTPUT"
 
       # Both share the tenant's Cost Management quota, which the gate cannot tolerate being throttled. The report does not
-      # start while a deployment workflow is running (at most 30 minutes), and quality.mjs pauses before every run
-      # of an eval while one runs, so a release that starts mid-report is not throttled by the report's next question.
+      # start while a deployment workflow is running (at most 30 minutes), and quality.mjs pauses before every run of an
+      # eval while one runs (at most an hour per stage), so a release that starts mid-report is not throttled by the
+      # report's next question. A failed lookup is unknown: it is asked again, and never fails this job.
       - name: Wait for running deployment gates
         run: |
           deadline=$((SECONDS + 1800))
           while true; do
             busy=0
+            unknown=0
             for status in in_progress queued; do
               count=$(gh run list --repo "$GITHUB_REPOSITORY" --status "$status" --limit 50 --json workflowName \
-                --jq '[.[] | select(.workflowName == "Deploy main to production" or .workflowName == "Deploy feature branch to test slot" or .workflowName == "Live AI evaluation gate")] | length') || count=1 # a failed lookup is asked again
+                --jq '[.[] | select(.workflowName == "Deploy main to production" or .workflowName == "Deploy feature branch to test slot" or .workflowName == "Live AI evaluation gate")] | length') || { count=0; unknown=1; }
               busy=$((busy + count))
             done
-            if [[ "$busy" == 0 ]]; then
+            if [[ "$busy" == 0 && "$unknown" == 0 ]]; then
               break
             fi
             if (( SECONDS > deadline )); then
-              echo "::warning::A deployment gate was still running after 30 minutes; starting anyway."
+              echo "::warning::After 30 minutes a deployment gate was still running or GitHub did not say; starting anyway."
               break
             fi
-            echo "Waiting for $busy running deployment workflow(s)."
+            if [[ "$busy" == 0 ]]; then
+              echo "GitHub did not say whether a deployment workflow is running; asking again."
+            else
+              echo "Waiting for $busy running deployment workflow(s)."
+            fi
             sleep 60
           done
 

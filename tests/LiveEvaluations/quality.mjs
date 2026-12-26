@@ -37,12 +37,16 @@ export const GATE_WORKFLOWS = Object.freeze([
     "Live AI evaluation gate",
 ]);
 const GATE_POLL_MS = 60 * 1000;
+// All the waiting one stage may do. It covers several gates (about 12 minutes each) and leaves four hours of the stage's
+// five for its evals, so a stage never runs out of time by waiting.
+export const MAX_GATE_WAIT_MS = 60 * 60 * 1000;
 
 // Counts deployment workflows that are running or queued, through the GitHub CLI the workflow already authenticates.
-// An unreadable answer is "none": this tier never blocks anything, so it does not stall on a failed lookup.
+// Returns null when none was seen but a lookup failed: unknown is neither busy nor free.
 export async function countRunningGates(execute = promisify(execFile), repository = process.env.GITHUB_REPOSITORY) {
     if (!repository) return 0;
     let busy = 0;
+    let unknown = false;
     for (const status of ["in_progress", "queued"]) {
         try {
             const { stdout } = await execute("gh", [
@@ -51,31 +55,56 @@ export async function countRunningGates(execute = promisify(execFile), repositor
             ], { timeout: 30000 });
             busy += JSON.parse(stdout).filter((name) => GATE_WORKFLOWS.includes(name)).length;
         } catch {
-            // Unknown is not busy: see above.
+            unknown = true;
         }
     }
-    return busy;
+    return busy === 0 && unknown ? null : busy;
 }
 
 // Both tiers share the tenant's Cost Management quota, which the gate cannot tolerate being throttled. Before every run of
 // a case this report waits while a deployment workflow is running, so a release that starts mid-report is never throttled by
-// the report's next case (a case already running when the gate starts is the only overlap).
+// the report's next case. An unknown answer waits too, because a gate may be running. The waiting is bounded per stage:
+// after that the evals go on with a warning, since the gate asks a throttled question again but a stage that waited past
+// its own time limit would turn red without having run its evals.
 export function yieldToGates({
     count = countRunningGates,
     sleep = (milliseconds, signal) => delay(milliseconds, undefined, { signal }),
     log = console.log,
     pollMs = GATE_POLL_MS,
+    maxWaitMs = MAX_GATE_WAIT_MS,
+    now = Date.now,
 } = {}) {
+    // Lanes wait side by side, so the stage's waiting is the time in which at least one of them waited.
+    let waitedMs = 0;
+    let waiting = 0;
+    let since = 0;
+    let exhausted = false;
+    const spentMs = () => waitedMs + (waiting > 0 ? now() - since : 0);
     return async (scenario, signal) => {
-        let announced = false;
-        for (let busy = await count(); busy > 0; busy = await count()) {
-            if (!announced) {
-                log(`Pausing before "${scenario.label ?? scenario.id}": ${busy} deployment workflow(s) running; the report yields to them.`);
-                announced = true;
+        if (exhausted) return;
+        let busy = await count();
+        if (busy === 0) return;
+        if (waiting++ === 0) since = now();
+        try {
+            let announced;
+            for (; busy !== 0; busy = await count()) {
+                if (spentMs() >= maxWaitMs) {
+                    if (!exhausted)
+                        log(`::warning::Waited ${Math.round(maxWaitMs / 60000)} minutes for deployment workflows in this stage; its remaining evals run without waiting.`);
+                    exhausted = true;
+                    return;
+                }
+                const reason = busy === null
+                    ? "GitHub did not say whether a deployment workflow is running; asking again"
+                    : `${busy} deployment workflow(s) running; the report yields to them`;
+                if (announced !== (busy === null)) log(`Pausing before "${scenario.label ?? scenario.id}": ${reason}.`);
+                announced = busy === null;
+                await sleep(pollMs, signal);
             }
-            await sleep(pollMs, signal);
+            log("No deployment workflow is running; resuming.");
+        } finally {
+            if (--waiting === 0) waitedMs += now() - since;
         }
-        if (announced) log("Deployment workflows finished; resuming.");
     };
 }
 

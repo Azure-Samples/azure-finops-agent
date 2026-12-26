@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
     AUDIT,
     FINDINGS,
@@ -26,6 +28,7 @@ import {
 import {
     DEFAULT_QUALITY_THRESHOLD,
     GATE_WORKFLOWS,
+    MAX_GATE_WAIT_MS,
     combineReports,
     countRunningGates,
     evaluateQuality,
@@ -641,6 +644,96 @@ test("a known limitation is not asked again, is not a first rejection, and count
     }
 });
 
+test("a contested eval is green or amber by most of its accepted runs, whatever their order", async () => {
+    const flagged = extended.find((scenario) => scenario.knownIssue);
+    for (const [runs, expected] of [
+        ["pass known pass", "pass"], ["pass pass known", "pass"], ["known known pass", "known"], ["pass known known", "known"],
+    ]) {
+        const directory = await createDirectory();
+        try {
+            const outcomes = ["fail", ...runs.split(" ")];
+            let finished;
+            await runCases(
+                [flagged], directory, sha, suiteHash,
+                async (scenario, path) => {
+                    const outcome = outcomes.shift();
+                    const result = pass(scenario);
+                    if (outcome === "fail") Object.assign(result, { accepted: false, reasons: ["Unsupported claim."] });
+                    if (outcome === "known") {
+                        Object.assign(result, { accepted: false, reasons: ["Judge rated the session inefficient (2/5): a web search after Learn answered."] });
+                        Object.assign(result.judge, { efficient: false, efficiencyScore: 2, avoidableCalls: 2 });
+                    }
+                    await writeFile(path, JSON.stringify(result));
+                    return outcome === "pass" ? 0 : 1;
+                },
+                async () => {}, true, 0,
+                {
+                    environment: {},
+                    sampling: MAJORITY_OF_FIVE,
+                    evaluate: (cases, rows, commit, hash) => evaluateQuality(cases, rows, commit, hash, { expected: extended, threshold: 0 }),
+                    presentation: presentationFor([flagged], 0, true),
+                    onFinish: (rows) => { finished = rows; },
+                },
+            );
+            assert.equal(statusOf(flagged, finished[0]), expected, runs);
+            assert.equal(finished[0].result.judge.efficiencyScore === 2, expected === "known", "the row shows a run of that status");
+        } finally {
+            await rm(directory, { recursive: true, force: true });
+        }
+    }
+});
+
+test("a suite that stops ends the other lanes' waits for a deployment gate and lets a running eval finish", async () => {
+    const directory = await createDirectory();
+    try {
+        const [broken, waiting, running] = extended.filter((scenario) => !scenario.knownIssue);
+        const planned = [broken, waiting, running];
+        const executed = [];
+        let started;
+        let nowWaiting;
+        const bothBusy = Promise.all([
+            new Promise((done) => { started = done; }), new Promise((done) => { nowWaiting = done; }),
+        ]);
+        let finished;
+        await assert.rejects(runCases(
+            planned, directory, sha, suiteHash,
+            async (scenario, path) => {
+                executed.push(scenario.id);
+                const result = pass(scenario);
+                if (scenario === broken) {
+                    await bothBusy;
+                    Object.assign(result, { accepted: false, reasons: ["Unsupported claim."] });
+                } else {
+                    started();
+                    await delay(100);
+                }
+                await writeFile(path, JSON.stringify(result));
+                return scenario === broken ? 1 : 0;
+            },
+            async () => {}, true, 0,
+            {
+                environment: {},
+                sampling: MAJORITY_OF_FIVE,
+                maxFirstRejections: 1,
+                laneOf: (scenario) => scenario.id,
+                // The gate never ends: only the suite's own stop can end this wait.
+                beforeCase: async (scenario, signal) => {
+                    if (scenario !== waiting) return;
+                    nowWaiting();
+                    await delay(60_000, undefined, { signal });
+                },
+                evaluate: (cases, rows, commit, hash) => evaluateQuality(cases, rows, commit, hash, { expected: extended, threshold: 1 }),
+                presentation: presentationFor(planned, 1, true),
+                onFinish: (rows) => { finished = rows; },
+            },
+        ), /1 questions were rejected on their first run/);
+        assert.deepEqual(executed.sort(), [broken.id, running.id].sort());
+        assert.equal(finished.find((row) => row.id === running.id).failures.length, 0);
+    } finally {
+        await rm(directory, { recursive: true, force: true });
+    }
+});
+
 test("the gate run also produces the dashboard and keeps failing closed", async () => {
     const directory = await createDirectory();
     try {
@@ -737,7 +830,40 @@ test("the report pauses before a case while a deployment workflow runs and resum
     await assert.rejects(cancelled({ label: "x" }, stop.signal), /cancelled/);
 });
 
-test("running deployment workflows are counted by name, an unreadable answer is none, and outside CI nothing is asked", async () => {
+test("an unknown answer waits like a running gate, and a stage's waiting is bounded across its evals and lanes", async () => {
+    const logs = [];
+    let clock = 0;
+    const counts = [null, 1, 0];
+    const options = { sleep: async (milliseconds) => { clock += milliseconds; }, log: (line) => logs.push(line), pollMs: 60000, now: () => clock };
+    await yieldToGates({ ...options, count: async () => counts.shift() })({ label: "Cost trend" });
+    assert.equal(clock, 120000);
+    assert.match(logs[0], /GitHub did not say whether a deployment workflow is running; asking again/);
+    assert.match(logs[1], /1 deployment workflow\(s\) running/);
+    // A gate that never ends, or a lookup that never answers, costs the stage its bound once, not once per eval.
+    for (const answer of [1, null]) {
+        logs.length = 0;
+        clock = 0;
+        const wait = yieldToGates({ ...options, count: async () => answer, maxWaitMs: 300000 });
+        await wait({ label: "first" });
+        await wait({ label: "second" });
+        assert.equal(clock, 300000);
+        assert.deepEqual(logs.filter((line) => line.startsWith("::warning::")).length, 1);
+    }
+    // Two lanes waiting at the same time spend the same minutes, not twice as many.
+    clock = 0;
+    let busy = true;
+    const shared = yieldToGates({
+        ...options, count: async () => (busy ? 1 : 0), maxWaitMs: 300000,
+        sleep: async () => { await delay(5); clock += 30000; if (clock >= 240000) busy = false; },
+    });
+    await Promise.all([shared({ label: "a" }), shared({ label: "b" })]);
+    assert.ok(clock < 300000, "neither lane ran out, although their waits add up to more than the bound");
+    const stage = readFileSync(new URL("../../.github/workflows/ai-quality-report.yml", import.meta.url), "utf8");
+    const limits = [...stage.matchAll(/^        timeout-minutes: (\d+)$/gm)].map(([, minutes]) => Number(minutes) * 60000);
+    assert.ok(limits.length > 0 && limits.every((limit) => MAX_GATE_WAIT_MS * 4 < limit), "waiting leaves most of a stage's time for its evals");
+});
+
+test("running deployment workflows are counted by name, an unreadable answer is unknown, and outside CI nothing is asked", async () => {
     const asked = [];
     const execute = async (command, args) => {
         asked.push([command, args]);
@@ -751,8 +877,13 @@ test("running deployment workflows are counted by name, an unreadable answer is 
     assert.equal(await countRunningGates(execute, "owner/repo"), 3);
     assert.deepEqual(asked.map(([command]) => command), ["gh", "gh"]);
     assert.ok(asked.every(([, args]) => args.includes("--repo") && args.includes("owner/repo")));
-    assert.equal(await countRunningGates(async () => { throw new Error("gh missing"); }, "owner/repo"), 0);
-    assert.equal(await countRunningGates(async () => ({ stdout: "not json" }), "owner/repo"), 0);
+    assert.equal(await countRunningGates(async () => { throw new Error("gh missing"); }, "owner/repo"), null);
+    assert.equal(await countRunningGates(async () => ({ stdout: "not json" }), "owner/repo"), null);
+    const halfRead = async (_command, args) => {
+        if (args.includes("queued")) throw new Error("HTTP 502");
+        return { stdout: JSON.stringify([GATE_WORKFLOWS[0]]) };
+    };
+    assert.equal(await countRunningGates(halfRead, "owner/repo"), 1, "a gate that was seen counts although the other lookup failed");
     assert.equal(await countRunningGates(execute, ""), 0);
     assert.equal(asked.length, 2, "no repository, no lookup");
     assert.ok(!GATE_WORKFLOWS.includes("AI quality report"), "the report never waits for itself");
@@ -1112,6 +1243,12 @@ test("each scenario explains what it checks, what happened, what the judge score
     // It does not block, but the run page warns about it.
     const [warning] = renderAnnotations([scenario], [{ ...retriedRow, ...unstable }], { title: "T", accepted: true });
     assert.match(warning, /^::warning title=🟡 Unstable.*::run 5 times: 2 earlier runs failed/);
+    // A known limitation that needed more runs says both.
+    const flagged = extended.find((item) => item.knownIssue);
+    const amber = { ...retriedRow, ...unstable, id: flagged.id, failures: [INEFFICIENT_FAILURE] };
+    assert.match(renderLogLine({ index: 0, total: 1, scenario: flagged, row: amber }), /↳ .*\n.*↻ run 5 times: 2 earlier runs failed/);
+    const [limited] = renderAnnotations([flagged], [amber], { title: "T", accepted: true });
+    assert.match(limited, /^::warning title=🟠 .*Also unstable, run 5 times: 2 earlier runs failed/);
     assert.match(judgeSentence(info), /^The judge rejected the answer: grounded ✅, complete ❌, efficiency ★★★★☆ 4\/5 \(1 avoidable call, 1 extra round, about 3 s of waste\)\.$/);
     const markdown = explainMarkdown(scenario, row, false);
     assert.match(markdown, /QueryAzure · cost · reprojected · projection_failed/);

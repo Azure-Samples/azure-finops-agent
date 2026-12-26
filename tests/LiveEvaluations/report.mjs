@@ -476,7 +476,9 @@ export function renderLogLine({ index, total, scenario, row, color = false }) {
     const lines = [parts.join(" ")];
     if (status === "fail" || status === "known")
         lines.push(paint(status === "fail" ? "31" : "33", `           ↳ ${row.failures.join(" ")}`));
-    else if ((row.attempts ?? 1) > 1)
+    if (status === "known" && (row.attempts ?? 1) > 1)
+        lines.push(paint("33", `           ↻ ${retrySentence(row.retriedAfter, row.attempts)}`));
+    else if (status === "pass" && (row.attempts ?? 1) > 1)
         lines.push(paint("33", `           ↻ passed on its ${row.attempts === 2 ? "second run" : "later runs"}; ${retrySentence(row.retriedAfter, row.attempts)}`));
     return lines.join("\n");
 }
@@ -500,7 +502,10 @@ export function renderAnnotations(cases, results, context, maximum = 10, { failu
         lines.push(command("error", `🔴 ${item.scenario.label ?? item.scenario.id}`, `${judgeSentence(info)} Why: ${whyOf(item)}`));
     }
     for (const item of board.items.filter((entry) => entry.status === "known").slice(0, maximum))
-        lines.push(command("warning", `🟠 ${item.scenario.label ?? item.scenario.id}`, item.scenario.knownIssue));
+        lines.push(command("warning", `🟠 ${item.scenario.label ?? item.scenario.id}`,
+            (item.row?.attempts ?? 1) > 1
+                ? `${item.scenario.knownIssue} Also unstable, ${retrySentence(item.row.retriedAfter, item.row.attempts)}.`
+                : item.scenario.knownIssue));
     // A pass that needed more runs does not block, but it is a defect worth tracing.
     for (const item of board.items.filter((entry) => entry.status === "pass" && (entry.row?.attempts ?? 1) > 1).slice(0, maximum))
         lines.push(command("warning", `🟡 Unstable: ${item.scenario.label ?? item.scenario.id}`,
