@@ -5,7 +5,9 @@ name: AI quality report
 # a deployment. It lives in its own workflow so a failing eval cannot stop a release and the gate keeps its single,
 # unconditional contract. The run graph is the picture: 🧭 Plan → one green or red box per stage → 🏁 Scoreboard. Each
 # stage's summary explains every eval in it (what it checks, what happened, what the judge scored and why), failing
-# evals are annotated on the run page, and "Re-run failed jobs" re-runs only the red stages.
+# evals are annotated on the run page, and "Re-run failed jobs" re-runs only the red stages. A rejected answer is
+# decided like a gate case, by a majority of up to five unchanged runs, and a failed eval stops neither its stage nor the
+# others: one odd answer neither turns the report red nor hides the other evals.
 # It runs after every successful production deployment (no deployment waits for it), weekly, and on demand from the
 # Actions tab (optionally for chosen evals).
 
@@ -47,6 +49,8 @@ permissions:
 concurrency:
   group: ai-quality-report
   cancel-in-progress: false
+  # By default a newly queued report cancels the one already waiting, which then shows as a cancelled run.
+  queue: max
 
 jobs:
   # Credential-free: validates the evaluation code and the inputs, decides which stages have evals to run, and waits
@@ -79,26 +83,32 @@ jobs:
         run: node tests/LiveEvaluations/quality.mjs --plan >> "$GITHUB_OUTPUT"
 
       # Both share the tenant's Cost Management quota, which the gate cannot tolerate being throttled. The report does not
-      # start while a deployment workflow is running (at most 30 minutes), and quality.mjs pauses before every eval while
-      # one runs, so a release that starts mid-report is not throttled by the report's next eval.
+      # start while a deployment workflow is running (at most 30 minutes), and quality.mjs pauses before every run of an
+      # eval while one runs (at most an hour per stage), so a release that starts mid-report is not throttled by the
+      # report's next question. A failed lookup is unknown: it is asked again, and never fails this job.
       - name: Wait for running deployment gates
         run: |
           deadline=$((SECONDS + 1800))
           while true; do
             busy=0
+            unknown=0
             for status in in_progress queued; do
               count=$(gh run list --repo "$GITHUB_REPOSITORY" --status "$status" --limit 50 --json workflowName \
-                --jq '[.[] | select(.workflowName == "Deploy main to production" or .workflowName == "Deploy feature branch to test slot" or .workflowName == "Live AI evaluation gate")] | length')
+                --jq '[.[] | select(.workflowName == "Deploy main to production" or .workflowName == "Deploy feature branch to test slot" or .workflowName == "Live AI evaluation gate")] | length') || { count=0; unknown=1; }
               busy=$((busy + count))
             done
-            if [[ "$busy" == 0 ]]; then
+            if [[ "$busy" == 0 && "$unknown" == 0 ]]; then
               break
             fi
             if (( SECONDS > deadline )); then
-              echo "::warning::A deployment gate was still running after 30 minutes; starting anyway."
+              echo "::warning::After 30 minutes a deployment gate was still running or GitHub did not say; starting anyway."
               break
             fi
-            echo "Waiting for $busy running deployment workflow(s)."
+            if [[ "$busy" == 0 ]]; then
+              echo "GitHub did not say whether a deployment workflow is running; asking again."
+            else
+              echo "Waiting for $busy running deployment workflow(s)."
+            fi
             sleep 60
           done
 
@@ -110,13 +120,12 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.stages), 'start-page')
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 330
     environment: ai-evaluation
-    # actions: write lets a stage with a failed eval cancel the run, stopping the other stages.
     permissions: &stage-permissions
       contents: read
       id-token: write
-      actions: write
+      actions: read
     env: &stage-env
       EVAL_CLIENT_ID: ${{ secrets.AZURE_EVAL_CLIENT_ID }}
       EVAL_LOGIN_SUBSCRIPTION: ${{ secrets.AZURE_EVAL_SUBSCRIPTION_ID }}
@@ -185,10 +194,10 @@ jobs:
       - name: Build the candidate evaluator
         run: dotnet build tests/LiveEvaluations/LiveEvaluations.csproj --configuration Release --nologo
 
-      # A pause for a deployment workflow counts against this limit; a stage that pauses long ends partial, reported as
-      # not accepted, rather than holding the runner past the job limit.
+      # A pause for a deployment workflow counts against this limit, which is as long as the gate's own so that a slow
+      # release does not turn the stage red. Without a pause or a rejected answer a stage takes 1 to 15 minutes.
       - name: Run this stage's evals
-        timeout-minutes: 80
+        timeout-minutes: 300
         run: node tests/LiveEvaluations/quality.mjs
 
       - name: Publish this stage's evals
@@ -209,18 +218,12 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      # A failed eval is final: this stage started no further eval, and cancelling the run stops the other stages too.
-      # The scoreboard still runs (if: always()) and shows what failed.
-      - name: Stop the other stages after a failed eval
-        if: failure()
-        run: gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
-
   cost:
     name: 📊 Cost analysis
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.stages), 'cost')
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 330
     environment: ai-evaluation
     permissions: *stage-permissions
     env: *stage-env
@@ -231,7 +234,7 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.stages), 'safety')
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 330
     environment: ai-evaluation
     permissions: *stage-permissions
     env: *stage-env
@@ -242,7 +245,7 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.stages), 'multilingual')
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 330
     environment: ai-evaluation
     permissions: *stage-permissions
     env: *stage-env

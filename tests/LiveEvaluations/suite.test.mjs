@@ -29,7 +29,6 @@ import {
     executeCase,
     LIVE_SUITE_SIZE,
     MAJORITY_OF_FIVE,
-    RERUN_ONCE,
     SYSTEMIC_FIRST_REJECTIONS,
     MINIMUM_EFFICIENCY_SCORE,
     preparePrivateDiagnostics,
@@ -1231,7 +1230,7 @@ test("suite execution writes all results but rejects one failed answer", async (
     }
 });
 
-test("with one re-run (the quality report), a final service throttle is retried once after its deadline with the rubric unchanged", async () => {
+test("a final service throttle is asked again after its deadline with the rubric unchanged", async () => {
     const directory = await createDirectory();
     try {
         const planned = cases.slice(0, 3);
@@ -1260,19 +1259,19 @@ test("with one re-run (the quality report), a final service throttle is retried 
             async () => {},
             false,
             0,
-            { sampling: RERUN_ONCE },
+            { sampling: MAJORITY_OF_FIVE },
         );
-        assert.deepEqual(calls, [planned[0].id, planned[1].id, planned[1].id, planned[2].id, planned[2].id]);
+        assert.deepEqual(calls, [planned[0], ...Array(4).fill(planned[1]), ...Array(3).fill(planned[2])].map(({ id }) => id));
         assert.equal(verdict.accepted, false);
         const report = JSON.parse(await readFile(join(directory, "results.json"), "utf8"));
         const retried = report.results.find((row) => row.id === planned[1].id);
         assert.equal(retried.failures.length, 0);
-        assert.equal(retried.attempts, 2);
+        assert.equal(retried.attempts, 4);
         assert.equal(retried.retriedAfter.throttled, true);
-        // A failure without a throttle is retried too, without waiting for a quota window, and stays failed.
+        // A failure without a throttle is asked again too, without waiting for a quota window, and stays failed.
         const failed = report.results.find((row) => row.id === planned[2].id);
         assert.ok(failed.failures.length > 0);
-        assert.equal(failed.attempts, 2);
+        assert.equal(failed.attempts, 3);
         assert.equal(failed.retriedAfter.throttled, false);
     } finally {
         await rm(directory, { recursive: true, force: true });
@@ -1306,16 +1305,16 @@ test("a throttle rerun waits a full quota window even after a short service dead
             async () => {},
             false,
             0,
-            { throttleRetryQuietMs: 400, sampling: RERUN_ONCE },
+            { throttleRetryQuietMs: 400, sampling: MAJORITY_OF_FIVE },
         );
-        assert.equal(starts.length, 2);
+        assert.equal(starts.length, 4);
         assert.ok(starts[1] - firstEnded >= 380, `rerun started ${starts[1] - firstEnded}ms after the refusal`);
     } finally {
         await rm(directory, { recursive: true, force: true });
     }
 });
 
-test("with one re-run, a throttled case that still fails after its single retry remains failed", async () => {
+test("a case the service throttles in every run remains failed", async () => {
     const directory = await createDirectory();
     try {
         const planned = cases.slice(0, 1);
@@ -1337,9 +1336,9 @@ test("with one re-run, a throttled case that still fails after its single retry 
             async () => {},
             false,
             0,
-            { sampling: RERUN_ONCE },
+            { sampling: MAJORITY_OF_FIVE },
         );
-        assert.equal(executed, 2);
+        assert.equal(executed, 3);
         assert.equal(verdict.accepted, false);
     } finally {
         await rm(directory, { recursive: true, force: true });
@@ -1433,8 +1432,6 @@ test("a forbidden tool call or another case's result is final, also after an acc
     const later = await runGate([scenario], (_, run) => (run === 1 && {}) || (run === 3 && { change: forbidden }));
     assert.deepEqual(later.runs, [3]);
     assert.ok(later.report.results[0].failures.some((failure) => failure.startsWith("Forbidden tool called:")));
-    const quality = await runGate([scenario], (_, run) => run === 1 && { change: forbidden }, { sampling: RERUN_ONCE });
-    assert.deepEqual(quality.runs, [2], "final failures belong to the gate's rule only");
     const miscounted = await runGate([scenario], () => ({ change: (result) => { forbidden(result); result.toolCount++; } }));
     assert.deepEqual(miscounted.runs, [1], "a tool list that is wrong in another way does not hide the forbidden call");
     const foreign = await runGate([scenario], () => ({ change: (result) => { result.sha = "d".repeat(40); } }));
@@ -1524,56 +1521,6 @@ test("a question whose last run left no result still shows how often it ran and 
     assert.equal(row.retriedAfter.rejections, 2);
     assert.match(summary, /It ended without a result: the run crashed or timed out; run 3 times: 2 earlier runs failed/);
     assert.doesNotMatch(summary, /It did not run/);
-});
-
-// With fail-fast off (a local full run of the quality report), a failed scenario runs once more, unchanged, and fails
-// only when both runs fail, so a pass that needed its second run is published as flaky.
-test("with one re-run, a failed case runs once more, unchanged, and fails only when both runs fail", async () => {
-    const directory = await createDirectory();
-    try {
-        const planned = cases.slice(0, 3);
-        const runs = new Map();
-        const seen = [];
-        const verdict = await runCases(
-            planned, directory, sha, suiteHash,
-            async (scenario, path) => {
-                seen.push(scenario);
-                const run = (runs.get(scenario.id) ?? 0) + 1;
-                runs.set(scenario.id, run);
-                const result = pass(scenario);
-                // The second case fails its first run only; the third fails both, as a real defect does.
-                const fails = (scenario === planned[1] && run === 1) || scenario === planned[2];
-                if (fails) {
-                    result.accepted = false;
-                    Object.assign(result.judge, { accepted: false, complete: false, findings: ["missing_result"] });
-                    result.reasons = ["Missing result."];
-                }
-                await writeFile(path, JSON.stringify(result));
-                return fails ? 1 : 0;
-            },
-            async () => {},
-            false,
-            0,
-            { sampling: RERUN_ONCE },
-        );
-        assert.deepEqual(planned.map((scenario) => runs.get(scenario.id)), [1, 2, 2]);
-        // The retry asks the same question against the same contracts.
-        assert.ok(seen.filter((scenario) => scenario.id === planned[1].id).every((scenario) => scenario === planned[1]));
-        assert.equal(verdict.accepted, false);
-        const report = JSON.parse(await readFile(join(directory, "results.json"), "utf8"));
-        const flaky = report.results.find((row) => row.id === planned[1].id);
-        assert.equal(flaky.failures.length, 0);
-        assert.equal(flaky.attempts, 2);
-        // A pass that needed its retry stays visible with the first run's host-written reasons and judge codes.
-        assert.deepEqual(flaky.retriedAfter.findings, ["missing_result"]);
-        assert.ok(flaky.retriedAfter.failures.includes("Structured judge rejected the answer."));
-        assert.equal(flaky.retriedAfter.throttled, false);
-        const broken = report.results.find((row) => row.id === planned[2].id);
-        assert.ok(broken.failures.includes("Structured judge rejected the answer."));
-        assert.equal(broken.attempts, 2);
-    } finally {
-        await rm(directory, { recursive: true, force: true });
-    }
 });
 
 test("internal-test runs publish verdicts but withhold answers and judge rationale", async () => {
@@ -1666,7 +1613,7 @@ test("encrypted CI diagnostics keep failed-case rationale readable only with the
     }
 });
 
-test("with one re-run, a case that passed on its retry keeps its failed first run in the encrypted diagnostics only", async () => {
+test("a case that won its majority keeps its failed first run in the encrypted diagnostics only", async () => {
     const directory = await createDirectory();
     const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
     const recipient = diagnosticsRecipient(publicKey.export({ type: "spki", format: "pem" }));
@@ -1685,9 +1632,9 @@ test("with one re-run, a case that passed on its retry keeps its failed first ru
                 return run === 1 ? 1 : 0;
             },
             async () => {}, false, 0,
-            { encryptDiagnosticsTo: recipient, sampling: RERUN_ONCE },
+            { encryptDiagnosticsTo: recipient, sampling: MAJORITY_OF_FIVE },
         );
-        assert.equal(run, 2);
+        assert.equal(run, 4);
         const published = JSON.parse(await readFile(join(directory, "results.json"), "utf8")).results[0];
         assert.equal(published.failures.length, 0);
         assert.deepEqual(published.retriedAfter.findings, ["wrong_figure"]);

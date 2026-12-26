@@ -402,6 +402,20 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("https://learn.microsoft.com/microsoft-agent-365/admin/agent-shadow-ai", Prompt);
     }
 
+    // The card lost its majority again on 26 December 2026: no lookup asked for the pages that name the registry's,
+    // Foundry's and Power Platform's roles and licences, and the row that merges the lists pointed back at the others.
+    [Fact]
+    public void TheAgentInventoryLooksUpEveryListsLicenceAndRoleAndEachRowNamesThem()
+    {
+        Assert.Contains("Agent 365 service description feature availability (its table gives the license of each admin center capability", Prompt);
+        Assert.Contains("Agent Registry role needed to view all agents in the Microsoft 365 admin center", Prompt);
+        Assert.Contains("Foundry Control Plane Fleet agent inventory RBAC role Foundry User", Prompt);
+        Assert.Contains("Power Platform inventory access requirements and roles", Prompt);
+        Assert.Contains("License: <list> <license>, <list> <license>; Preview: <list> <preview>; Role: <list> <role>, <list> <role>", Prompt);
+        Assert.Contains("it never points to other steps, the requirements above or source access", Prompt);
+        Assert.Contains("one name that is enough ends the part", Prompt);
+    }
+
     [Fact]
     public void WebSearchIsOnByDefaultAndScopedToPublicNews()
     {
@@ -427,7 +441,13 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("'Azure OpenAI GPT' followed by the generation number for each newer GPT generation", Prompt);
         Assert.Contains("x.meterName.ToLower().Contains(\"glbl\") in query and contains(tolower(meterName),'glbl') in $filter", Prompt);
         Assert.Contains("effectiveStartDate is when a price took effect, not when the model was released", Prompt);
-        Assert.Contains("pick each family's newest model by the version in its meter or SKU names", Prompt);
+        Assert.Contains("pick each family's newest models by the version in their meter or SKU names", Prompt);
+        // Comparing versions across a family's lines dropped Claude Haiku (one release behind Opus and Sonnet) and named
+        // another model best value (two of three runs, 26 December 2026).
+        Assert.Contains("comparing versions only within one line", Prompt);
+        Assert.Contains("the highest version of every line is newest and gets its own row", Prompt);
+        Assert.Contains("a fast, priority or batch rate of a model is a price of that model, never a row of its own", Prompt);
+        Assert.Contains("every current line of the family included", withSearch);
         // A newest-models answer listed one of the two GPT variants that share the highest version, and the judge called
         // the other one missing (live gate, 10 November 2026).
         Assert.Contains("every model that shares that version, such as two variants of one release, is newest too and gets its own row", Prompt);

@@ -1,10 +1,12 @@
 // The AI quality report: node tests/LiveEvaluations/quality.mjs
 //
-// Runs the thirteen most important evals the deployment gate does not (CORE_STAGES: the start-page questions customers
-// asked most, three cost questions, four trust guarantees including a signed-out user, and another language) against
+// Runs the fifteen most important evals the deployment gate does not (CORE_STAGES: the start-page questions customers
+// asked most, four cost questions, four trust guarantees including a signed-out user, and another language) against
 // the same candidate handler, tools and judge, and reports each one red or green; EVAL_SCOPE=all runs every extended
-// scenario locally. It never blocks a deployment: the gate in suite.mjs stays at its 23 curated scenarios. This run
-// fails (red) only when the share of scored evals that pass drops below the quality bar, or when it cannot complete.
+// scenario locally. It never blocks a deployment: the gate in suite.mjs stays at its 23 curated scenarios. A
+// rejected answer is decided like a gate case, by a majority of up to five unchanged runs, so chance does not turn the
+// report red. A stage is red when one of its evals loses that majority; the scoreboard, when the share of scored evals
+// that pass drops below the quality bar; either, when it cannot complete.
 
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -17,8 +19,7 @@ import { GROUP_META, renderAnnotations, renderHtml, scoreboard } from "./report.
 import { CORE_STAGES, buildCoreSuite, buildExtendedSuite, extendedLane, stageTitle } from "./scenarios.mjs";
 import {
     COST_QUOTA_WINDOW_MS,
-    RERUN_ONCE,
-    SINGLE_RUN,
+    MAJORITY_OF_FIVE,
     assertCandidateRevision,
     diagnosticsRecipient,
     executeCase,
@@ -36,45 +37,75 @@ export const GATE_WORKFLOWS = Object.freeze([
     "Live AI evaluation gate",
 ]);
 const GATE_POLL_MS = 60 * 1000;
+// All the waiting one stage may do. It covers several gates (about 12 minutes each) and leaves four hours of the stage's
+// five for its evals, so a stage never runs out of time by waiting.
+export const MAX_GATE_WAIT_MS = 60 * 60 * 1000;
 
 // Counts deployment workflows that are running or queued, through the GitHub CLI the workflow already authenticates.
-// An unreadable answer is "none": this tier never blocks anything, so it does not stall on a failed lookup.
-export async function countRunningGates(execute = promisify(execFile), repository = process.env.GITHUB_REPOSITORY) {
+// Returns null when none was seen but a lookup failed: unknown is neither busy nor free. A stopped run ends the lookup.
+export async function countRunningGates(execute = promisify(execFile), repository = process.env.GITHUB_REPOSITORY, signal) {
     if (!repository) return 0;
     let busy = 0;
+    let unknown = false;
     for (const status of ["in_progress", "queued"]) {
         try {
             const { stdout } = await execute("gh", [
                 "run", "list", "--repo", repository, "--status", status, "--limit", "50",
                 "--json", "workflowName", "--jq", "[.[].workflowName]",
-            ], { timeout: 30000 });
+            ], { timeout: 30000, signal });
             busy += JSON.parse(stdout).filter((name) => GATE_WORKFLOWS.includes(name)).length;
         } catch {
-            // Unknown is not busy: see above.
+            signal?.throwIfAborted();
+            unknown = true;
         }
     }
-    return busy;
+    return busy === 0 && unknown ? null : busy;
 }
 
-// Both tiers share the tenant's Cost Management quota, which the gate cannot tolerate being throttled. Before each case
-// this report waits while a deployment workflow is running, so a release that starts mid-report is never throttled by
-// the report's next case (a case already running when the gate starts is the only overlap).
+// Both tiers share the tenant's Cost Management quota, which the gate cannot tolerate being throttled. Before every run of
+// a case this report waits while a deployment workflow is running, so a release that starts mid-report is never throttled by
+// the report's next case. An unknown answer waits too, because a gate may be running. The waiting is bounded per stage:
+// after that the evals go on with a warning, since the gate asks a throttled question again but a stage that waited past
+// its own time limit would turn red without having run its evals.
 export function yieldToGates({
-    count = countRunningGates,
+    count = (signal) => countRunningGates(undefined, undefined, signal),
     sleep = (milliseconds, signal) => delay(milliseconds, undefined, { signal }),
     log = console.log,
     pollMs = GATE_POLL_MS,
+    maxWaitMs = MAX_GATE_WAIT_MS,
+    now = Date.now,
 } = {}) {
+    // Lanes wait side by side, so the stage's waiting is the time in which at least one of them waited.
+    let waitedMs = 0;
+    let waiting = 0;
+    let since = 0;
+    let exhausted = false;
+    const spentMs = () => waitedMs + (waiting > 0 ? now() - since : 0);
     return async (scenario, signal) => {
-        let announced = false;
-        for (let busy = await count(); busy > 0; busy = await count()) {
-            if (!announced) {
-                log(`Pausing before "${scenario.label ?? scenario.id}": ${busy} deployment workflow(s) running; the report yields to them.`);
-                announced = true;
+        if (exhausted) return;
+        let busy = await count(signal);
+        if (busy === 0) return;
+        if (waiting++ === 0) since = now();
+        try {
+            let announced;
+            for (; busy !== 0; busy = await count(signal)) {
+                if (spentMs() >= maxWaitMs) {
+                    if (!exhausted)
+                        log(`::warning::Waited ${Math.round(maxWaitMs / 60000)} minutes for deployment workflows in this stage; its remaining evals run without waiting.`);
+                    exhausted = true;
+                    return;
+                }
+                const reason = busy === null
+                    ? "GitHub did not say whether a deployment workflow is running; asking again"
+                    : `${busy} deployment workflow(s) running; the report yields to them`;
+                if (announced !== (busy === null)) log(`Pausing before "${scenario.label ?? scenario.id}": ${reason}.`);
+                announced = busy === null;
+                await sleep(pollMs, signal);
             }
-            await sleep(pollMs, signal);
+            log("No deployment workflow is running; resuming.");
+        } finally {
+            if (--waiting === 0) waitedMs += now() - since;
         }
-        if (announced) log("Deployment workflows finished; resuming.");
     };
 }
 
@@ -167,6 +198,8 @@ export function presentationFor(cases, threshold, partial) {
 // 🏁 scoreboard with a green or red box per stage. A stage is green only when none of its evals is red (a known
 // limitation stays amber); "Re-run failed jobs" re-runs only the red stages; the scoreboard applies the quality bar.
 export const STAGE_LAYOUT = "stage";
+// A stage has at most six evals, so three first rejections already point to a broken candidate or service, not to chance.
+export const STAGE_FIRST_REJECTIONS = 3;
 
 export function stagePresentationFor(group, cases) {
     return {
@@ -176,7 +209,7 @@ export function stagePresentationFor(group, cases) {
         required: cases.length,
         heatmap: false,
         intro: [
-            "One stage of the AI quality report. It is green only when every eval in it passes; a known limitation stays amber and does not fail it. Each eval below says what it checks, what the agent did, what the judge scored and why. The 🏁 Scoreboard job combines every stage.",
+            "One stage of the AI quality report. It is green only when every eval in it passes; a known limitation stays amber and does not fail it. An eval whose first answer is rejected is asked again, unchanged, until three later answers are accepted or three in all are rejected; a pass that needed this is marked unstable, and three evals rejected on their first run stop the stage. Each eval below says what it checks, what the agent did, what the judge scored and why. The 🏁 Scoreboard job combines every stage.",
         ],
     };
 }
@@ -357,11 +390,11 @@ async function main() {
         Math.min(Math.max(Number(process.env.EVAL_CASE_PAUSE_SECONDS ?? 20) || 0, 0), 120) * 1000,
         {
             privateDiagnosticsDirectory: process.env.EVAL_PRIVATE_DIAGNOSTICS_DIRECTORY,
-            // A failed eval is final and stops the run (maintainer decision, 18 November 2026): no lane starts another
-            // eval, and the workflow cancels the other stages, so a red run spends no more time or quota. A local run
-            // with EVAL_FAIL_FAST=false runs every eval and retries a failed one once, to show flakiness.
-            failFast: process.env.EVAL_FAIL_FAST !== "false",
-            sampling: process.env.EVAL_FAIL_FAST === "false" ? RERUN_ONCE : SINGLE_RUN,
+            // As in the gate: one rejected answer decides nothing, and every eval gets its verdict, so one report names
+            // every failed eval. This replaced "one failed answer cancels the whole report" on 26 December 2026.
+            failFast: process.env.EVAL_FAIL_FAST === "true",
+            sampling: MAJORITY_OF_FIVE,
+            maxFirstRejections: stageLayout ? STAGE_FIRST_REJECTIONS : Infinity,
             laneOf: extendedLane,
             throttleRetryQuietMs: COST_QUOTA_WINDOW_MS,
             encryptDiagnosticsTo,
