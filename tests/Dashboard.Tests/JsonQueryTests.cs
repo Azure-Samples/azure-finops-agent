@@ -76,6 +76,19 @@ public sealed class JsonQueryTests
         Assert.Equal("2", Run("""[{"a":1},{"a":2}]""", "Max(x => x.a)"));
     }
 
+    // The benchmark rule's crop: each model's own lines under its own name, and an empty list where the page has none.
+    [Fact]
+    public void ALeaderboardCropKeepsEachModelsOwnLines()
+    {
+        const string board = "1 | Model A 5.6 | 87.2 | 2026-12-21\n4 | Model B 6.3 | 80.9 | 2026-12-11\n9 | Model B 5.4 | 61.0 | 2026-04-01\n";
+        Assert.Equal("""{"a":["1 | Model A 5.6 | 87.2 | 2026-12-21"],"b":["4 | Model B 6.3 | 80.9 | 2026-12-11"],"c":[]}""",
+            Run(board, """
+                new { a = lines.Where(l => l.ToLower().Contains("model a 5.6")).Take(8),
+                      b = lines.Where(l => l.ToLower().Contains("model b 6.3")).Take(8),
+                      c = lines.Where(l => l.ToLower().Contains("model c 4")).Take(8) }
+                """));
+    }
+
     // 18 November 2026: an assessment read a TagKey grouping's r.CostCenter, which no row has, as null and reported the
     // month's cost as untagged; the rows carry the tag in TagKey and TagValue. A table's rows hold exactly its columns.
     [Fact]

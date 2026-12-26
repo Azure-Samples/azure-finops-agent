@@ -89,7 +89,10 @@ public sealed class SessionQualityGuidanceTests
     [InlineData("three products are three searches in the first response, never one now and another later")]
     [InlineData("directly with microsoft_docs_fetch instead of searching for them")]
     [InlineData("https://learn.microsoft.com/azure/cost-management-billing/costs/customize-cost-analysis-views")]
-    [InlineData("Do not assume the user's agreement. Cite the pages read and answer directly without a hosted search")]
+    // With the pages already read, 23 of 30 answers still searched the web for them (26 December 2026).
+    [InlineData("your first response is only microsoft_docs_fetch calls, for these two Microsoft Learn pages")]
+    [InlineData("These pages answer the whole question: once they have returned, your next response is the final answer")]
+    [InlineData("your first response is only these reads. Once they have returned, your next response is the final answer")]
     [InlineData("never a third round, a reworded search, a page reached through another page's links")]
     [InlineData("A broad product overview is not enough to say a field is absent")]
     [InlineData("use \"unconfirmed\" only when the required source could not be read")]
@@ -447,6 +450,8 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("already satisfies any instruction to use the web for current information, prices or citations", withSearch);
         Assert.Contains("a price it returned this turn is already up to date", withSearch);
         Assert.Contains("so an answer built from them needs no web citation", withSearch);
+        Assert.Contains("A page microsoft_docs_fetch returned is already open, complete and citable", withSearch);
+        Assert.Contains("For such a question no web search, page open, site: search or verification call follows a Learn read", withSearch);
         Assert.Contains("web_search is never a calculator or unit converter (no \"calculator:\" queries)", withSearch);
         Assert.Contains("A question about the current or last billing period uses timeframe BillingMonthToDate or TheLastBillingMonth", Prompt);
         Assert.Contains("unitOfMeasure is '1K' on older token meters and '1M' on newer ones, so return per-1M rates from that same query as retailPrice * (unitOfMeasure == \"1K\" ? 1000 : 1), never with one fixed factor", Prompt);
@@ -475,6 +480,10 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("Only when the user asks for model benchmarks, speed or latency, answer directly with no clarifying question", withSearch);
         Assert.Contains("one row per newest priced model of each requested family", withSearch);
         Assert.Contains("Name newer benchmarked versions that have no Foundry price in one sentence below the table instead of adding rows", withSearch);
+        // None of 33 local answers gave the newest DeepSeek release's score, which the leaderboards list; the judge rejected
+        // the omission only sometimes, so the same answer passed or failed by chance (26 December 2026).
+        Assert.Contains("each with the score and date the read gives it", withSearch);
+        Assert.Contains("each score's own date, never a range", withSearch);
         Assert.Contains("A Foundry model price, deployment-type, PTU, caching or cost-estimate question needs no web search", withSearch);
         Assert.Contains("never search the web or documentation to identify or name models, their availability or deployment types for a pricing question", Prompt);
         // A price answer once added "newer announced" models from release trackers that no returned evidence supported.
@@ -497,6 +506,11 @@ public sealed class SessionQualityGuidanceTests
         // never see, while the same leaderboard read as a page held scores for 5 of them and showed the sixth has none.
         Assert.Contains("then read at most one results page it found, with QueryAzure GET and never through web search", withSearch);
         Assert.Contains("a web search's own page view is not shown and can be partial), and take every figure from that read", withSearch);
+        // Crops that tested a lone "4" returned 80 and more mixed rows, and answers then copied a neighbouring row's date or
+        // called a scored model unscored (3 of 15 local best-value runs, 26 December 2026).
+        Assert.Contains("into one object with one property per priced model, each holding only that model's own lines", withSearch);
+        Assert.Contains("because a single digit such as \"4\" is in almost every line of a ranked board", withSearch);
+        Assert.Contains("Copy each model's score and its date from its own property", withSearch);
         // The cap-AI-spending eval stated a GitHub budget limit from a page it had only opened through web search, which the
         // user and the judge never see, while the page it did read never mentioned it (quality report, 16 November 2026).
         Assert.Contains("A web search only finds pages: the pages it opens and its result snippets are not shown to the user", withSearch);
