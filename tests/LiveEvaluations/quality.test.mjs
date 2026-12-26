@@ -887,6 +887,17 @@ test("running deployment workflows are counted by name, an unreadable answer is 
     assert.equal(await countRunningGates(execute, ""), 0);
     assert.equal(asked.length, 2, "no repository, no lookup");
     assert.ok(!GATE_WORKFLOWS.includes("AI quality report"), "the report never waits for itself");
+    // A stopped stage ends the lookup it is in and starts no other; the stop is never read as an unknown answer.
+    const stop = new AbortController();
+    let lookups = 0;
+    const hanging = (_command, _args, { signal }) => new Promise((_resolve, reject) => {
+        lookups++;
+        signal.addEventListener("abort", () => reject(new Error("killed")), { once: true });
+    });
+    const waiting = yieldToGates({ count: (signal) => countRunningGates(hanging, "owner/repo", signal), log: () => {} })({ label: "x" }, stop.signal);
+    stop.abort(new Error("halted"));
+    await assert.rejects(waiting, /halted/);
+    assert.equal(lookups, 1);
 });
 
 test("runCases awaits the beforeCase hook before every case and the gate's default adds nothing", async () => {

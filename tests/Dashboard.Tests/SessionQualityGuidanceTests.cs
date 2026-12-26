@@ -402,6 +402,20 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("https://learn.microsoft.com/microsoft-agent-365/admin/agent-shadow-ai", Prompt);
     }
 
+    // The card lost its majority again on 26 December 2026: no lookup asked for the pages that name the registry's,
+    // Foundry's and Power Platform's roles and licences, and the row that merges the lists pointed back at the others.
+    [Fact]
+    public void TheAgentInventoryLooksUpEveryListsLicenceAndRoleAndEachRowNamesThem()
+    {
+        Assert.Contains("Agent 365 service description feature availability (its table gives the license of each admin center capability", Prompt);
+        Assert.Contains("Agent Registry role needed to view all agents in the Microsoft 365 admin center", Prompt);
+        Assert.Contains("Foundry Control Plane Fleet agent inventory RBAC role Foundry User", Prompt);
+        Assert.Contains("Power Platform inventory access requirements and roles", Prompt);
+        Assert.Contains("License: <list> <license>, <list> <license>; Preview: <list> <preview>; Role: <list> <role>, <list> <role>", Prompt);
+        Assert.Contains("it never points to other steps, the requirements above or source access", Prompt);
+        Assert.Contains("one name that is enough ends the part", Prompt);
+    }
+
     [Fact]
     public void WebSearchIsOnByDefaultAndScopedToPublicNews()
     {

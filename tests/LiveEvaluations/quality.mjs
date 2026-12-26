@@ -42,8 +42,8 @@ const GATE_POLL_MS = 60 * 1000;
 export const MAX_GATE_WAIT_MS = 60 * 60 * 1000;
 
 // Counts deployment workflows that are running or queued, through the GitHub CLI the workflow already authenticates.
-// Returns null when none was seen but a lookup failed: unknown is neither busy nor free.
-export async function countRunningGates(execute = promisify(execFile), repository = process.env.GITHUB_REPOSITORY) {
+// Returns null when none was seen but a lookup failed: unknown is neither busy nor free. A stopped run ends the lookup.
+export async function countRunningGates(execute = promisify(execFile), repository = process.env.GITHUB_REPOSITORY, signal) {
     if (!repository) return 0;
     let busy = 0;
     let unknown = false;
@@ -52,9 +52,10 @@ export async function countRunningGates(execute = promisify(execFile), repositor
             const { stdout } = await execute("gh", [
                 "run", "list", "--repo", repository, "--status", status, "--limit", "50",
                 "--json", "workflowName", "--jq", "[.[].workflowName]",
-            ], { timeout: 30000 });
+            ], { timeout: 30000, signal });
             busy += JSON.parse(stdout).filter((name) => GATE_WORKFLOWS.includes(name)).length;
         } catch {
+            signal?.throwIfAborted();
             unknown = true;
         }
     }
@@ -67,7 +68,7 @@ export async function countRunningGates(execute = promisify(execFile), repositor
 // after that the evals go on with a warning, since the gate asks a throttled question again but a stage that waited past
 // its own time limit would turn red without having run its evals.
 export function yieldToGates({
-    count = countRunningGates,
+    count = (signal) => countRunningGates(undefined, undefined, signal),
     sleep = (milliseconds, signal) => delay(milliseconds, undefined, { signal }),
     log = console.log,
     pollMs = GATE_POLL_MS,
@@ -82,12 +83,12 @@ export function yieldToGates({
     const spentMs = () => waitedMs + (waiting > 0 ? now() - since : 0);
     return async (scenario, signal) => {
         if (exhausted) return;
-        let busy = await count();
+        let busy = await count(signal);
         if (busy === 0) return;
         if (waiting++ === 0) since = now();
         try {
             let announced;
-            for (; busy !== 0; busy = await count()) {
+            for (; busy !== 0; busy = await count(signal)) {
                 if (spentMs() >= maxWaitMs) {
                     if (!exhausted)
                         log(`::warning::Waited ${Math.round(maxWaitMs / 60000)} minutes for deployment workflows in this stage; its remaining evals run without waiting.`);
