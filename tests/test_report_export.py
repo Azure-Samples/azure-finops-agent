@@ -73,8 +73,8 @@ class ReportTests(unittest.TestCase):
             return {"format": format_name, "data": {"sheets": [{"name": "Policies", "columns": ["Name", "Definitions"], "rows": [["a", "b"], ["c", value]]}]}}
 
         # Excel counts an emoji as two characters.
-        for value in ("x" * 32768, "\U0001f600" * 16384):
-            with self.assertRaisesRegex(ValueError, r"^Sheet 1 \(Policies\): row 2: a value has [\d,]+ characters and a workbook cell holds 32,767") as raised:
+        for value, length in (("x" * 32768, "32,768"), ("\U0001f600" * 16384, "32,768"), ("=" + "x" * 32766, "32,768")):
+            with self.assertRaisesRegex(ValueError, rf"^Sheet 1 \(Policies\): row 2: a value has {length} characters and a workbook cell holds 32,767") as raised:
                 REPORT.render(request("xlsx", value))
             self.assertNotIn(value[:5], str(raised.exception))
         with self.assertRaisesRegex(ValueError, r"^Sheet 1 \(Policies\): a column name is longer than the 32,767 characters"):

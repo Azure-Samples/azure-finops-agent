@@ -92,10 +92,13 @@ internal static partial class EvidenceInspector
             {
                 "complete" => property.Value.ValueKind == JsonValueKind.False,
                 "partial" => property.Value.ValueKind == JsonValueKind.True,
-                "status" or "outcome" => property.Value.ValueKind == JsonValueKind.String && property.Value.GetString() == "partial",
+                "status" or "outcome" => property.Value.ValueKind == JsonValueKind.String && IsUnfinished(property.Value.GetString()),
                 _ => HoldsCoverage(property.Name) && IsMarked(property.Value),
             }));
     }
+
+    private static bool IsUnfinished(string? state) =>
+        state is "accepted" or "inProgress" or "dispatching" or "unknown" or "partial" or "ambiguous" or "missing";
 
     private static bool HoldsCoverage(string name) =>
         name is "_finops" or "sourceEvidence" or "results" or "resolution" or "coverage" or "rows" or "result" or "body";
@@ -136,7 +139,7 @@ internal static partial class EvidenceInspector
                 if (property.Name is "status" or "outcome" && value.ValueKind == JsonValueKind.String)
                 {
                     if (value.GetString() is "failed" or "cancelled") success = false;
-                    if (value.GetString() is "accepted" or "inProgress" or "dispatching" or "unknown" or "partial" or "ambiguous" or "missing") partial = true;
+                    if (IsUnfinished(value.GetString())) partial = true;
                 }
                 if (HoldsCoverage(property.Name)) Visit(value);
             }

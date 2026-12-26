@@ -44,8 +44,12 @@ def workbook_text(value):
     return value
 
 
+def workbook_length(cell):
+    return len(cell.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def fits_workbook(cell):
-    return not isinstance(cell, str) or len(cell) <= MAX_WORKBOOK_CELL // 2 or len(cell.encode("utf-16-le", "surrogatepass")) // 2 <= MAX_WORKBOOK_CELL
+    return not isinstance(cell, str) or len(cell) <= MAX_WORKBOOK_CELL // 2 or workbook_length(cell) <= MAX_WORKBOOK_CELL
 
 
 def check_text_and_chart(where, sheet):
@@ -296,7 +300,7 @@ def render(request):
             for value in row:
                 try:
                     if not fits_workbook(safe_cell(value)) and workbook_format:
-                        raise ValueError(f"a value has {len(value):,} characters and a workbook cell holds {MAX_WORKBOOK_CELL:,}; create CSV or HTML, or have the query return only the fields the file needs")
+                        raise ValueError(f"a value has {workbook_length(safe_cell(value)):,} characters and a workbook cell holds {MAX_WORKBOOK_CELL:,}; create CSV or HTML, or have the query return only the fields the file needs")
                 except ValueError as error:
                     raise ValueError(f"{where}: row {index}: {error}") from None
         check_text_and_chart(where, sheet)

@@ -84,6 +84,11 @@ public sealed class ArtifactTests
     [InlineData("function One { class Base : Synthetic.Root { } }\nclass Base { }\n[DscResource()] class Setting : Base { [DscProperty()] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 3: The DSC resource 'Setting' must have at least one key property", null)]
     [InlineData("class Item { }\n[DscResource()] class Setting { [DscProperty(Key = [Item[]])] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 2: The DSC resource 'Setting' must have at least one key property", null)]
     [InlineData("[DscResource()] class Setting { [DscProperty(NotConfigurable = [Synthetic.Flags]::Yes)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 1: The DSC resource 'Setting' must have at least one key property", null)]
+    [InlineData("[DscResource()] class Setting { [DscProperty()] [Synthetic.Other(Key = [Synthetic.Flags]::Yes)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n", "line 1: The DSC resource 'Setting' must have at least one key property", null)]
+    [InlineData("class Base : Synthetic.Root { }\nfunction One { class Base { }\n[DscResource()] class Setting : Base { [DscProperty()] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } } }\n", "line 3: The DSC resource 'Setting' must have at least one key property", null)]
+    [InlineData("if ($true) { if ($true) { class Base : Synthetic.Root { } } }\nfunction One { class Base { }\n[DscResource()] class Setting : Base { [DscProperty()] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } } }\n", "line 3: The DSC resource 'Setting' must have at least one key property", null)]
+    // PowerShell knows this type, whose name starts with a keyword the parser may not see.
+    [InlineData("param([ValidateSet([System.Management.Automation.Language.ConfigurationDefinitionAst]::Name)] $Name)\n", "line 1: Attribute argument must be a constant or a script block.", null)]
     [InlineData("<#\nUsing the wrong quote broke this script.\n#>\nWrite-Host \"\nUsing it\n\"\nWrite-Host 'open\n", "line 7: The string is missing the terminator: '.", null)]
     public async Task PowerShellScriptsThatDoNotParseAreReturnedForCorrection(string content, string error, string? hint)
     {
@@ -116,6 +121,9 @@ public sealed class ArtifactTests
     [InlineData("function One { enum Mode { Open } }\nfunction Two { param([ValidateRange([Mode]::Open, 5)][int]$Rank) }\n")]
     [InlineData("function One { enum Mode { Open } }\n[DscResource()] class Setting { [DscProperty(Key = [Mode]::Open)] [string] $Key; [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
     [InlineData("class Base { [DscProperty(Key = [int][Synthetic.Mode]::Open)] [string] $Key }\n[DscResource()] class Setting : Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("class Base { }\nfunction One { class Base : Synthetic.Root { }\n[DscResource()] class Setting : Base { [Setting] Get() { return $this } } }\n")]
+    [InlineData("if ($true) { if ($true) { class Base { } } }\nfunction One { class Base : Synthetic.Root { }\n[DscResource()] class Setting : Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } } }\n")]
+    [InlineData("class ConfigurationItem { [string] $Name; ConfigurationItem([string] $name) { $this.Name = $name } }\nfunction Get-Item1 { param([ConfigurationItem] $UsingItem) $configuration_1 = $UsingItem; $configuration_1 }\n")]
     public async Task PowerShellScriptsThatParsePass(string content) =>
         Assert.Empty(await PowerShellSyntax.CheckAsync(content, TimeSpan.FromSeconds(60), default) ?? throw new InvalidOperationException("The script was not checked."));
 
@@ -133,6 +141,7 @@ public sealed class ArtifactTests
     [InlineData("configuration namespace Synthetic\n{}")]
     [InlineData("using namespace System.Net\nWrite-Host $using:name\nusing `\n module ./synthetic.psm1")]
     [InlineData("Write-Host 'open; \"$(using module ./synthetic.psm1)\"")]
+    [InlineData("$configurationA = 1; configuration`\n Synthetic { }; configuration\u00C4 { }; using1 module ./a.psm1; using<# note #> module ./synthetic.psm1")]
     public void PowerShellNeverLoadsAnythingWhileParsing(string content)
     {
         string?[] parsed = [PowerShellSyntax.Neutralize(content), PowerShellSyntax.Checkable(content)];

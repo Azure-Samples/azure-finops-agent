@@ -81,12 +81,15 @@ public sealed class KeptRowsTests
     private const string Sheet = "{\"source\":\"Synthetic\",\"sheets\":[{\"rowsFrom\":\"costs\"}]}";
 
     // A source can say that it is incomplete below its root. A query's result does not show that, so the coverage line does.
-    [Fact]
-    public async Task ASourceThatSaysItIsIncompleteStaysPartialWhenItIsCropped()
+    [Theory]
+    [InlineData("\"results\":{\"partial\":true}")]
+    [InlineData("\"status\":\"inProgress\"")]
+    [InlineData("\"sourceEvidence\":{\"outcome\":\"unknown\"}")]
+    public async Task ASourceThatSaysItIsIncompleteStaysPartialWhenItIsCropped(string mark)
     {
         using var turn = new ToolExecutionContext("kept", 101, default);
         var items = string.Join(',', Enumerable.Range(0, 2_000).Select(index => $"{{\"name\":\"synthetic-resource-{index:0000}\"}}"));
-        var response = $"HTTP 200 OK\n{{\"results\":{{\"partial\":true}},\"items\":[{items}]}}";
+        var response = $"HTTP 200 OK\n{{{mark},\"items\":[{items}]}}";
         Assert.True(EvidenceInspector.Inspect(response).Partial);
 
         Keep(response, "items.Select(r => new { r.name })", "costs", out var kept);

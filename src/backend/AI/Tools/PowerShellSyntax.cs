@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Management.Automation;
 using System.Management.Automation.Language;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -148,7 +149,8 @@ internal static partial class PowerShellSyntax
             "DscResourceMissingGetMethod" or "DscResourceMissingSetMethod" or "DscResourceMissingTestMethod" => !CanInherit(error),
             // Only the value given to Key says whether a property is the key.
             "DscResourceMissingKeyProperty" => !CanInherit(error) && !Lineage(error).SelectMany(type => type.Members).OfType<PropertyMemberAst>()
-                .SelectMany(property => property.Attributes).SelectMany(attribute => attribute.NamedArguments)
+                .SelectMany(property => property.Attributes).Where(attribute => attribute.TypeName.GetReflectionAttributeType() == typeof(DscPropertyAttribute))
+                .SelectMany(attribute => attribute.NamedArguments)
                 .Any(argument => argument.ArgumentName.Equals("Key", StringComparison.OrdinalIgnoreCase) && HoldsUnknown(argument.Argument.Extent)),
             _ => !IsNotConstant(error) || Remains(error),
         });
@@ -164,7 +166,8 @@ internal static partial class PowerShellSyntax
             var next = new Stack<TypeDefinitionAst>(definitions.Where(definition => definition.Attributes.Any(attribute => Contains(attribute.Extent, error.Extent))));
             while (next.TryPop(out var type))
                 if (found.Add(type))
-                    foreach (var parent in type.BaseTypes.SelectMany(parent => Definitions(parent.TypeName))) next.Push(parent);
+                    foreach (var parent in type.BaseTypes)
+                        if (Definition(parent.TypeName) is { } known) next.Push(known);
             return found;
         }
 
@@ -182,17 +185,25 @@ internal static partial class PowerShellSyntax
             return new(characters);
         }
 
-        bool IsUnknown(ITypeName type) => HoldsUnknown(type.Extent) || type.GetReflectionType() is null && !Definitions(type).Any();
+        bool IsUnknown(ITypeName type) => HoldsUnknown(type.Extent) || type.GetReflectionType() is null && Definition(type) is null;
 
         // The script's own classes and enums have no reflection type while it is only parsed, but they are known inside the
-        // script block that defines them. Functions can each define one of the same name.
-        IEnumerable<TypeDefinitionAst> Definitions(ITypeName type) =>
-            definitions.Where(definition => definition.Name.Equals(type.FullName, StringComparison.OrdinalIgnoreCase) && Contains(Scope(definition).Extent, type.Extent));
+        // script block that defines them. Functions can each define one of the same name, and the innermost block's counts.
+        TypeDefinitionAst? Definition(ITypeName type) =>
+            definitions.Where(definition => definition.Name.Equals(type.FullName, StringComparison.OrdinalIgnoreCase) && Contains(Scope(definition).Extent, type.Extent))
+                .MaxBy(definition => Depth(Scope(definition)));
 
         static Ast Scope(Ast node)
         {
             do node = node.Parent; while (node is not ScriptBlockAst);
             return node;
+        }
+
+        static int Depth(Ast node)
+        {
+            var depth = 0;
+            for (var parent = node.Parent; parent is not null; parent = parent.Parent) depth++;
+            return depth;
         }
 
         bool HoldsUnknown(IScriptExtent extent) => unknown.Any(type => Contains(extent, type));
@@ -209,7 +220,8 @@ internal static partial class PowerShellSyntax
     // loads the resources of a configuration block. Both keywords are misspelled wherever they stand, so no placement,
     // comment or string form can hide one, and only in their last letter, so positions hold and a backtick before the
     // word still means what it did (`U is a letter, `u starts a Unicode escape). The comparison is the one PowerShell's
-    // keyword table uses.
+    // keyword table uses. A longer name that starts with one, such as ConfigurationDefinitionAst, is never the keyword and
+    // stays as it is, or a type PowerShell knows would look unknown.
     private const string Using = "using", NeutralUsing = "usinq", Configuration = "configuration", NeutralConfiguration = "configuratioq";
 
     internal static string Neutralize(string script) =>
@@ -222,7 +234,8 @@ internal static partial class PowerShellSyntax
     {
         var result = new StringBuilder(text);
         for (var at = 0; (at = text.IndexOf(word, at, StringComparison.OrdinalIgnoreCase)) >= 0; at += word.Length)
-            result[at + word.Length - 1] = replacement[^1];
+            if (at + word.Length == text.Length || !(char.IsAsciiLetterOrDigit(text[at + word.Length]) || text[at + word.Length] == '_'))
+                result[at + word.Length - 1] = replacement[^1];
         return result.ToString();
     }
 
