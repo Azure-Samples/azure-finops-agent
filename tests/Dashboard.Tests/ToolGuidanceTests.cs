@@ -84,7 +84,7 @@ public sealed class ToolGuidanceTests
     // (session evaluation, 12 November 2026). Management-group exports exist only for Enterprise Agreement (Learn,
     // Tutorial: Create and manage Cost Management exports), so that scope is read only for EA subscriptions.
     [InlineData("ReportMaturityScore", null, "its management groups only when the subscriptions are Enterprise Agreement (quotaId EnterpriseAgreement_2014-09-01; management-group exports exist for no other agreement, and hold usage only)")]
-    [InlineData("ReportMaturityScore", null, "Score 0 only when every scope you could read is empty")]
+    [InlineData("ReportMaturityScore", null, "Score 0 only when every one of these lists was read and is empty")]
     [InlineData("ReportMaturityScore", null, "/providers/Microsoft.CostManagement/scheduledActions;")]
     [InlineData("ReportMaturityScore", null, "An enabled budget notification (read for the budgets dimension) is also a cost alert")]
     [InlineData("ReportMaturityScore", null, "without api-version (the host adds it)")]
@@ -100,7 +100,18 @@ public sealed class ToolGuidanceTests
     [InlineData("ReportMaturityScore", null, "one dimension left open never withholds the card for the rest")]
     [InlineData("ReportMaturityScore", null, "never a shortcut past a read you can still make, such as a custom policy set's members")]
     [InlineData("ReportMaturityScore", null, "when they all fit one call of 50 url lines, each resource group")]
-    [InlineData("ReportMaturityScore", null, "when no subscription has a budget the dimension is unknown (partial), not 0")]
+    [InlineData("ReportMaturityScore", null, "or when a resource group is unread and no budget was found anywhere")]
+    // One denied line in a multi-url read made whole Crawl dimensions unknown: a managed resource group's 401 hid the
+    // subscription's own budget and enabled alerts, a billing account the user cannot see hid the exports, and one
+    // deleted policy definition hid the others (session evaluation, December 2026).
+    [InlineData("ReportMaturityScore", null, "the dimension is observed with evidenceCoverage=complete if the lines that succeeded found what it scores, and its detail names that scope")]
+    // The other way round, a denied read must not become a score: another subscription's budget says nothing about the
+    // one that was denied, and a central export can exist at a billing account that was.
+    [InlineData("ReportMaturityScore", null, "one that stays unread makes it unknown (partial), whatever the others returned")]
+    [InlineData("ReportMaturityScore", null, "if they found nothing it is unknown, never 0")]
+    [InlineData("ReportMaturityScore", null, "with no export found at another scope the dimension is unknown (partial)")]
+    [InlineData("ReportMaturityScore", null, "matters here only when no alert and no enabled notification was found")]
+    [InlineData("ReportMaturityScore", null, "returns 404 PolicyDefinitionNotFound or PolicySetDefinitionNotFound is resolved")]
     [InlineData("ReportMaturityScore", null, "A built-in initiative (policy set) is classified by its own displayName")]
     [InlineData("ReportMaturityScore", null, "A custom initiative cannot be classified by a generic set name")]
     [InlineData("ReportMaturityScore", null, "read that assigned set definition's properties.policyDefinitions member policyDefinitionIds")]

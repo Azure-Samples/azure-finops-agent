@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AzureFinOps.Dashboard.Infrastructure;
@@ -28,14 +29,16 @@ public sealed class ReportTools(long owner)
         format = format.ToLowerInvariant();
         if (format is not ("csv" or "xlsx" or "html")) return "Error: supported formats are csv, xlsx, html.";
         if (dataJson.Length > 2 * 1024 * 1024) return "Error: report data exceeds the 2 MB limit.";
-        JsonElement data;
+        object data;
+        List<int> incomplete = [];
         try
         {
             data = JsonSerializer.Deserialize<JsonElement>(dataJson);
             if (dataJson.Contains("rowsFrom", StringComparison.Ordinal) && JsonNode.Parse(dataJson) is JsonObject report)
             {
-                if (KeptRows.Expand(report) is { } problem) return $"Error: {problem}";
-                data = JsonSerializer.SerializeToElement(report);
+                (var problem, incomplete) = KeptRows.Expand(report);
+                if (problem is not null) return $"Error: {problem}";
+                data = report;
             }
         }
         catch (Exception exception) when (exception is JsonException or ArgumentException) { return "Error: report data must be valid JSON."; }
@@ -43,6 +46,7 @@ public sealed class ReportTools(long owner)
         {
             FileName = Environment.GetEnvironmentVariable("FINOPS_PYTHON") ?? (OperatingSystem.IsWindows() ? "python" : "python3"),
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardInputEncoding = new UTF8Encoding(false),
             UseShellExecute = false, CreateNoWindow = true
         };
         start.ArgumentList.Add(HelperScript.Value);
@@ -53,7 +57,7 @@ public sealed class ReportTools(long owner)
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
-            await process.StandardInput.WriteAsync(JsonSerializer.Serialize(new { format, data }).AsMemory(), timeout.Token);
+            await process.StandardInput.WriteAsync(JsonSerializer.Serialize(new { format, data, incomplete }, KeptRows.Plain).AsMemory(), timeout.Token);
             process.StandardInput.Close();
             await process.WaitForExitAsync(timeout.Token);
         }
@@ -74,6 +78,6 @@ public sealed class ReportTools(long owner)
         var name = TempFileHelper.SanitizeFilename(filename ?? "FinOps-Report", "FinOps-Report") + "." + format;
         var entry = ArtifactStore.Default.Register(owner, name, mime, content);
         var rows = response.RootElement.GetProperty("rows").GetInt32();
-        return $"__HTML_READY__:{entry.Id}:{entry.FileName}:{rows} rows ({format.ToUpperInvariant()})";
+        return $"__HTML_READY__:{entry.Id}:{entry.FileName}:{rows} rows ({format.ToUpperInvariant()}{(incomplete.Count > 0 ? ", incomplete source read" : "")})";
     }
 }

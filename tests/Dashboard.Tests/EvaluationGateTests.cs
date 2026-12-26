@@ -289,7 +289,9 @@ public sealed class EvaluationGateTests
             new("QueryAzure", true, "{}", null, corrected, 300, 301),
             new("QueryAzure", true, "{}", null, corrected.Replace("ActualCost", "AmortizedCost"), 400, 401),
             new("QueryAzure", true, "{}", null, """{"query":"2+2"}""", 500, 501),
-            new("QueryAzure", true, "{}", null, """{"url":"https://prices.azure.com/api/retail/prices?$filter=private"}""", 600, 601)
+            new("QueryAzure", true, "{}", null, """{"url":"https://prices.azure.com/api/retail/prices?$filter=private"}""", 600, 601),
+            new("QueryAzure", true, "PARTIAL RESULT: 1 of 2 requests failed; a failed request is unknown, not empty.\nprivate", null, """{"url":"/subscriptions/a/providers/Microsoft.Consumption/budgets\n/subscriptions/b/providers/Microsoft.Consumption/budgets"}""", 700, 701),
+            new("QueryAzure", true, "PARTIAL RESULT: 1 of 2 requests failed; a failed request is unknown, not empty. 1 of them is a 404 that says the requested item does not exist, which shows it is absent.\nprivate", null, """{"url":"/subscriptions/a/providers/Microsoft.Authorization/policyDefinitions/one\n/subscriptions/a/providers/Microsoft.Authorization/policyDefinitions/two"}""", 800, 801)
         ]);
         Assert.Equal(new QueryTrace("cost", null, "projection_failed"), traces[1]);
         Assert.Equal(new QueryTrace("cost", "reprojected", "cached"), traces[0]);
@@ -297,6 +299,8 @@ public sealed class EvaluationGateTests
         Assert.Null(traces[3]!.Repeat);
         Assert.Equal("calculation", traces[4]!.Source);
         Assert.Equal("RetailPrices", traces[5]!.Source);
+        Assert.Equal("partial", traces[6]!.Phase);
+        Assert.Null(traces[7]!.Phase);
         var json = JsonSerializer.Serialize(traces);
         Assert.Contains("\"source\":\"cost\"", json);
         Assert.DoesNotContain("private", json);

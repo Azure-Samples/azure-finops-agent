@@ -819,11 +819,11 @@ internal static partial class JsonQuery
         string? complete = null;
         if (whole is not null)
         {
-            var (all, cut) = Write(result, RowKeeper.MaxCharacters, budget);
+            var (all, cut) = Write(result, RowKeeper.MaxCharacters, budget, WholeJson);
             // The result can be a lazy query, so the cropped view is taken from the rows already computed.
             if (cut is null) (complete, result) = (all, JsonNode.Parse(all));
         }
-        var (json, note) = Write(result, maxCharacters, budget);
+        var (json, note) = Write(result, maxCharacters, budget, ResultJson);
         whole?.Invoke(complete);
         return _notNumbers ? (json, note is null ? NotNumbers : note + "\n" + NotNumbers) : (json, note);
     }
@@ -835,6 +835,9 @@ internal static partial class JsonQuery
     [ThreadStatic] private static bool _notNumbers;
 
     private static readonly JsonSerializerOptions ResultJson = new() { Converters = { new FiniteDouble(), new FiniteSingle() } };
+
+    // The complete copy is written as a report's data is, so its size is the one the report's limit is checked against.
+    private static readonly JsonSerializerOptions WholeJson = new(ResultJson) { Encoder = KeptRows.Plain.Encoder };
 
     private sealed class FiniteDouble : System.Text.Json.Serialization.JsonConverter<double>
     {
@@ -866,13 +869,13 @@ internal static partial class JsonQuery
         }
     }
 
-    private static (string Json, string? Note) Write(object? result, int maxCharacters, Budget budget)
+    private static (string Json, string? Note) Write(object? result, int maxCharacters, Budget budget, JsonSerializerOptions options)
     {
         if (result is null or string or JsonObject || result is not IEnumerable sequence)
         {
             var value = Plain(result);
-            var node = JsonSerializer.SerializeToNode(value, value?.GetType() ?? typeof(object), ResultJson);
-            var single = node?.ToJsonString() ?? "null";
+            var node = JsonSerializer.SerializeToNode(value, value?.GetType() ?? typeof(object), options);
+            var single = node?.ToJsonString(options) ?? "null";
             if (single.Length <= maxCharacters) return (single, null);
             return Shrink(node!, maxCharacters) is { } cut
                 ? (node!.ToJsonString(), $"Result truncated to the {maxCharacters / 1024} KB cap: {cut}. Narrow with Where, select fewer fields, or aggregate.")
@@ -888,7 +891,7 @@ internal static partial class JsonQuery
             if (text.Length >= maxCharacters) continue;
             var before = _notNumbers;
             var value = Plain(item);
-            var json = JsonSerializer.Serialize(value, value?.GetType() ?? typeof(object), ResultJson);
+            var json = JsonSerializer.Serialize(value, value?.GetType() ?? typeof(object), options);
             if (text.Length + json.Length > maxCharacters)
             {
                 _notNumbers = before;

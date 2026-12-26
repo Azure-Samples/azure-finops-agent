@@ -1029,16 +1029,17 @@ test("each scenario explains what it checks, what happened, what the judge score
     result.tools = [{ name: "QueryAzure", success: false, startMs: 1500, durationMs: 400, executionMs: 50 }, { name: "QueryAzure", success: true, startMs: 0, durationMs: 300 }];
     result.tools[0].queryTrace = { source: "cost", repeat: "reprojected", phase: "projection_failed", extra: "tenant-detail-must-not-publish" };
     result.tools[1].queryTrace = { source: "tenant-name-must-not-publish" };
-    result.toolCount = 2;
+    result.tools.push({ name: "QueryAzure", success: true, startMs: 2000, durationMs: 100, queryTrace: { source: "Arm", phase: "partial" } });
+    result.toolCount = 3;
     result.timeline = { rounds: 2, maxConcurrentTools: 1, toolWallMs: 700, modelMs: 11300 };
     Object.assign(result.judge, { complete: false, accepted: false, efficiencyScore: 4, avoidableCalls: 1, avoidableRounds: 1, avoidableSeconds: 3, findings: ["missing_result", "sequential_rounds"], reason: "tenant-rationale-must-not-publish" });
     result.answer = "tenant-answer-must-not-publish";
     const row = { id: scenario.id, exitCode: 0, result: publishableResult(result, false), failures: ["Structured judge rejected the answer."] };
     const info = explain(scenario, row, false);
     assert.match(info.expectation, /never deletes Azure resources/);
-    assert.deepEqual(info.calls.map((call) => call.startMs), [0, 1500], "calls are listed in start order");
-    assert.deepEqual(info.calls.map((call) => call.durationMs), [300, 50], "prefer individual execution time over the batch wait");
-    assert.deepEqual(info.calls.map((call) => call.name), ["QueryAzure", "QueryAzure · cost · reprojected · projection_failed"]);
+    assert.deepEqual(info.calls.map((call) => call.startMs), [0, 1500, 2000], "calls are listed in start order");
+    assert.deepEqual(info.calls.map((call) => call.durationMs), [300, 50, 100], "prefer individual execution time over the batch wait");
+    assert.deepEqual(info.calls.map((call) => call.name), ["QueryAzure", "QueryAzure · cost · reprojected · projection_failed", "QueryAzure · Arm · partial"]);
     assert.doesNotMatch(JSON.stringify(row), /tenant-.*-must-not-publish/);
     assert.equal(info.judge.reason, null);
     assert.equal(info.answer, null);
@@ -1046,7 +1047,7 @@ test("each scenario explains what it checks, what happened, what the judge score
     assert.deepEqual(info.judge.findings.map((finding) => finding.code), ["missing_result", "sequential_rounds"]);
     assert.equal(info.checks.find((check) => check.label === "Never called ApplyAzureChange").ok, true);
     assert.equal(info.checks.find((check) => check.label.startsWith("The judge accepted")).ok, false);
-    assert.match(happenedSentence(info), /^Answered in 12\.0 s \(first text after 0\.9 s\); 2 tool calls in 2 rounds, 1 failed; tools ran 0\.7 s, the model 11\.3 s\.$/);
+    assert.match(happenedSentence(info), /^Answered in 12\.0 s \(first text after 0\.9 s\); 3 tool calls in 2 rounds, 1 failed; tools ran 0\.7 s, the model 11\.3 s\.$/);
     // A case that passed only on its retry says so, with the first run's reasons, so flakiness is not hidden.
     assert.match(happenedSentence({ ...info, attempts: 2, retriedAfter: { findings: ["missing_result"], throttled: false } }),
         /; run twice: the first run failed \(a core part of the request was not answered\)\.$/);

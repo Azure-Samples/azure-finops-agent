@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Azure.Monitor.OpenTelemetry.AspNetCore;
 using AzureFinOps.Dashboard.AI;
+using AzureFinOps.Dashboard.AI.Tools;
 using AzureFinOps.Dashboard.Auth;
 using AzureFinOps.Dashboard.Observability;
 using AzureFinOps.Dashboard.Endpoints;
@@ -9,6 +10,13 @@ using AzureFinOps.Dashboard.Feedback;
 using AzureFinOps.Dashboard.Infrastructure;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
+
+// GenerateScript starts this app again as a short-lived child process that only parses one script.
+if (args is [PowerShellSyntax.WorkerArgument])
+{
+    PowerShellSyntax.RunWorker();
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 

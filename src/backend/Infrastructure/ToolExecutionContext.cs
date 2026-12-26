@@ -46,13 +46,37 @@ internal sealed class ToolExecutionContext : IDisposable
 
     // Query results a report of this turn takes its rows from; like the source reads above they end with the turn.
     private const int KeptCharacterBudget = 4 * 1024 * 1024;
-    private int _keptCharacters;
-    internal ConcurrentDictionary<string, KeptRows> KeptRows { get; } = new(StringComparer.Ordinal);
-    internal bool ReserveKeptCharacters(int characters)
+    internal const string TooLargeToKeep = "the result is too large for one report; select fewer fields or aggregate";
+    private readonly Lock _keeping = new();
+    private readonly Dictionary<string, KeptResult> _kept = new(StringComparer.Ordinal);
+
+    /// <summary>Every kept list by the name a report sheet gives as rowsFrom.</summary>
+    internal Dictionary<string, KeptRows> KeptRows
     {
-        if (Interlocked.Add(ref _keptCharacters, characters) <= KeptCharacterBudget) return true;
-        Interlocked.Add(ref _keptCharacters, -characters);
-        return false;
+        get { lock (_keeping) return _kept.Values.SelectMany(result => result.Lists).ToDictionary(StringComparer.Ordinal); }
+    }
+
+    /// <summary>
+    /// Drops what an earlier model response kept under the name when a new call takes it, so that a call which then fails,
+    /// or whose rows cannot be kept, never leaves older rows for a report. A parallel call of the same response keeps its
+    /// rows, also when it finished (from a cache) before this one began.
+    /// </summary>
+    internal void ReleaseKept(string name, int? round)
+    {
+        lock (_keeping)
+            if (_kept.TryGetValue(name, out var kept) && (kept.Round is null || kept.Round != round)) _kept.Remove(name);
+    }
+
+    /// <summary>Keeps one call's result under its name and returns null, or returns why it was not kept.</summary>
+    internal string? Keep(string name, KeptResult result)
+    {
+        lock (_keeping)
+        {
+            if (_kept.ContainsKey(name)) return $"another call of the same response already kept its rows as {name}; repeat this read with a different keepAs";
+            if (_kept.Values.Sum(kept => kept.Characters) + result.Characters > KeptCharacterBudget) return TooLargeToKeep;
+            _kept[name] = result;
+            return null;
+        }
     }
 
     internal static void MarkRetry()

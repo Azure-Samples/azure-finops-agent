@@ -92,6 +92,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         CancellationToken cancellationToken = default)
     {
         var urls = Urls(url);
+        var rows = RowKeeper.For(keepAs, string.IsNullOrWhiteSpace(combine) ? urls.Length : 1);
         if (urls.Length == 0 && !string.IsNullOrWhiteSpace(combine)) return "HTTP 400 BadRequest\ncombine runs over the responses of the url lines; give url, or use query alone for a calculation. No request was sent.";
         if (urls.Length == 0 && !string.IsNullOrWhiteSpace(query)) return Calculate(query, cancellationToken) + (string.IsNullOrWhiteSpace(keepAs) ? "" : "\nRows not kept for a report: a calculation reads no source.");
         if (urls.Length == 0) return "HTTP 400 BadRequest\nProvide url, or query alone for a calculation. No request was sent.";
@@ -99,6 +100,8 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             return "HTTP 405 MethodNotAllowed\nQueryAzure does not send PUT or PATCH. Propose the change with ApplyAzureChange so the user can approve it. No request was sent.";
         if ((JsonQuery.CancelledNegation(query) ?? JsonQuery.CancelledNegation(combine)) is { } cancelled)
             return $"HTTP 400 BadRequest\n{cancelled} No request was sent.";
+        if (RowKeeper.Problem(keepAs, !string.IsNullOrWhiteSpace(query) || !string.IsNullOrWhiteSpace(combine)) is { } unusable)
+            return $"HTTP 400 BadRequest\n{unusable} No request was sent.";
         if (urls.Length > 1 || !string.IsNullOrWhiteSpace(combine))
         {
             var verb = string.IsNullOrWhiteSpace(method) ? "GET" : method.Trim().ToUpperInvariant();
@@ -111,18 +114,16 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
                 missing?.SetTag("query.service", "copilotcost");
                 return HttpHelper.TokenMissing("CopilotCostToken", missing, "graph");
             }
-            var rows = RowKeeper.For(keepAs, string.IsNullOrWhiteSpace(combine) ? urls.Length : 1);
             var results = await FanOutAsync(urls, method, body, query, async (target, token) =>
             {
                 using var activity = HttpHelper.Telemetry.StartActivity("QueryAzure");
                 return await SendAsync(target, verb, text, activity, token);
             }, cancellationToken, combine, rows);
-            return rows?.Store(results) ?? results;
+            return rows?.Finish(results) ?? results;
         }
         using var activity = HttpHelper.Telemetry.StartActivity("QueryAzure");
-        var keeper = RowKeeper.For(keepAs, 1);
-        var result = Crop(await SendAsync(urls[0], method, ModelJson.Text(body), activity, cancellationToken), query, null, cancellationToken, keeper);
-        return keeper?.Store(result) ?? result;
+        var result = Crop(await SendAsync(urls[0], method, ModelJson.Text(body), activity, cancellationToken), query, null, cancellationToken, rows);
+        return rows?.Finish(result) ?? result;
     }
 
     private async Task<string> ApplyAzureChange(
@@ -268,21 +269,20 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         if (!string.IsNullOrWhiteSpace(combine)) return await CombineAsync(urls, combine.Trim(), send, cancellationToken, rows);
         var schemas = new ConcurrentDictionary<Type, int>();
         using var gate = new SemaphoreSlim(UrlConcurrency);
-        var outputs = await Task.WhenAll(urls.Select(async (url, index) =>
+        var texts = await Task.WhenAll(urls.Select(async (url, index) =>
         {
             await gate.WaitAsync(cancellationToken);
-            try
-            {
-                var text = Crop(await send(url, cancellationToken), query, (schemas, index + 1), cancellationToken, rows, index);
-                var evidence = EvidenceInspector.Inspect(text);
-                return (Text: text, evidence.Success, evidence.Partial, evidence.Fresh);
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                return (Text: "Error: " + exception.Message, Success: false, Partial: false, Fresh: false);
-            }
+            try { return Crop(await send(url, cancellationToken), query, (schemas, index + 1), cancellationToken, rows, index); }
+            catch (Exception exception) when (exception is not OperationCanceledException) { return "Error: " + exception.Message; }
             finally { gate.Release(); }
         }));
+        rows?.Keep();
+        var outputs = texts.Select(text =>
+        {
+            var shown = rows?.Shown(text) ?? text;
+            var evidence = EvidenceInspector.Inspect(shown);
+            return (Text: shown, evidence.Success, evidence.Partial, evidence.Fresh);
+        }).ToArray();
         var failed = outputs.Count(output => !output.Success);
         var partial = outputs.Count(output => output.Success && output.Partial);
         var absent = outputs.Count(output => !output.Success && IsAbsent(output.Text));
@@ -298,7 +298,9 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         {
             var output = outputs[index].Text;
             if (result.Length + output.Length > FanOutCharacters)
-                output = output.Split('\n')[0] + "\nOutput omitted to keep the combined result small; repeat this url alone or with a narrower query.";
+                output = output.Split('\n')[0] + (rows?.Holds(index) == true
+                    ? "\nNot shown, to keep the combined result small; its rows are kept for the report."
+                    : "\nOutput omitted to keep the combined result small; repeat this url alone or with a narrower query.");
             result.Append('[').Append(index + 1).Append("] ").Append(urls[index]).Append('\n').Append(output).Append("\n\n");
         }
         return result.ToString().TrimEnd();
@@ -330,7 +332,6 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             var raw = raws[index];
             var (head, text) = ResponseShaper.SplitPreamble(raw);
             var evidence = EvidenceInspector.Inspect(raw);
-            partial |= evidence.Partial;
             lines.Append('[').Append(index + 1).Append("] ").Append(urls[index]).Append('\n');
             if (!evidence.Success || head.StartsWith("HTTP 3", StringComparison.Ordinal))
             {
@@ -341,11 +342,10 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
                 continue;
             }
             var root = JsonQuery.Parse(text);
-            var metadata = JsonQuery.Metadata(root);
             responses.Add(root);
-            lines.Append(head.TrimEnd()).Append('\n');
-            if (metadata is not null) lines.Append("Coverage: ").Append(metadata.ToJsonString()).Append('\n');
-            lines.Append('\n');
+            var (coverage, incomplete) = Coverage(raw, head, root);
+            partial |= incomplete;
+            lines.Append(head.TrimEnd()).Append('\n').Append(coverage).Append('\n');
         }
         var absentNote = absent == 0 ? ""
             : $" {absent} of them {(absent == 1 ? "is a 404 that says" : "are 404s that say")} the requested item does not exist, which shows it is absent.";
@@ -379,15 +379,14 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         var success = evidence.Success && !head.StartsWith("HTTP 3", StringComparison.Ordinal);
         if (!success || string.IsNullOrWhiteSpace(query) && response.Length <= InlineCharacters) return response;
         var root = JsonQuery.Parse(body);
-        var metadata = JsonQuery.Metadata(root);
-        var coverage = metadata is null ? "" : $"Coverage: {metadata.ToJsonString()}\n";
+        var (coverage, partial) = Coverage(response, head, root);
         if (string.IsNullOrWhiteSpace(query))
             return $"{head}The {body.Length.ToString("N0", CultureInfo.InvariantCulture)}-character body is too large to return. Repeat the request with query to receive only what you need.\n{coverage}Schema:\n{Schema(root, schemas)}";
         try
         {
             // The result is the model's own projection, so provenance travels on the Coverage line rather than inside it.
             var (json, note) = JsonQuery.Evaluate(root, query.Trim(), QueryCharacters, cancellationToken,
-                rows is null ? null : whole => rows.Add(index, whole, evidence.Partial));
+                rows is null ? null : whole => rows.Add(index, whole, partial));
             return $"{head}{coverage}Query result:\n{json}{(note is null ? "" : "\n" + note)}";
         }
         catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -395,6 +394,16 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
             var reason = AnonymousType().Replace(exception.Message, "this object");
             return $"Error: the query failed: {reason}\nThe response ({head.Split('\n')[0]}) was received but not returned. Correct the query against this schema and repeat the request.\n{coverage}Schema:\n{Schema(root, schemas)}";
         }
+    }
+
+    // The response's own coverage fields, and whether it is incomplete. It can say so where a query's result no longer
+    // shows it: below its root, or in the notice under a cut body.
+    private static (string Line, bool Partial) Coverage(string response, string head, JsonNode root)
+    {
+        var metadata = JsonQuery.Metadata(root);
+        if (EvidenceInspector.SaysIncomplete(response) && metadata?["complete"]?.GetValueKind() != JsonValueKind.False) (metadata ??= [])["partial"] = true;
+        var line = metadata is null ? "" : $"Coverage: {metadata.ToJsonString()}\n";
+        return (line, EvidenceInspector.Inspect(head + line).Partial);
     }
 
     private static string Schema(JsonNode root, (ConcurrentDictionary<Type, int> Seen, int Index)? schemas)

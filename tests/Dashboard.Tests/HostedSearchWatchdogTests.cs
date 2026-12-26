@@ -24,9 +24,8 @@ public sealed class HostedSearchWatchdogTests
         using var watch = new HostedSearchWatchdog(CancellationToken.None, Short);
         watch.Started("ws_1");
         watch.Progress();
-        await Task.Delay(Wait);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Task.Delay(TimeSpan.FromSeconds(30), watch.Token));
 
-        Assert.True(watch.Token.IsCancellationRequested);
         Assert.True(watch.Stalled);
     }
 

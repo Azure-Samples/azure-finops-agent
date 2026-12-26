@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Management.Automation.Language;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -65,6 +66,22 @@ public sealed class ArtifactTests
     [Theory]
     [InlineData("Write-Host 'Pr\u00EAt'\nWrite-Host 'V\u00E9rifier l\u2019envoi'\n", "line 2: The string is missing the terminator: '.", "typographic quotes")]
     [InlineData("if ($true) {\n  Write-Host 'open'\n", "line 1: Missing closing '}'", null)]
+    [InlineData("$name = 'a'\nInvoke-Command { $using:name.ToString() }\n", "line 2: Expression is not allowed in a Using expression.", null)]
+    [InlineData("param(\n  [ValidateSet($regions)][string]$Region\n)\n", "line 2: Attribute argument must be a constant", null)]
+    // Errors that can follow from an unknown type are still the script's when no type is unknown.
+    [InlineData("param([ValidateSet([System.Enum]::GetNames([System.DayOfWeek]))][string]$Day)\n", "line 1: Attribute argument must be a constant", null)]
+    [InlineData("param([ValidateRange([datetime]::Today, [datetime]::MaxValue)][datetime]$From)\n", "line 1: Attribute argument must be a constant", null)]
+    [InlineData("param([ValidatePattern(\"^Microsoft.Compute::$kind$\")][string]$Name)\n", "line 1: Attribute argument must be a constant", null)]
+    [InlineData("enum Tier { Basic; Standard }\nfunction New-Plan { param([ValidateSet([tier]::Basic)][string]$Tier) }\n", "line 2: Attribute argument must be a constant", null)]
+    [InlineData("class Limits { static [int] $Max = 5 }\nfunction Get-Plan { param([ValidateRange(1, [Limits]::Max)][int]$Count) }\n", "line 2: Attribute argument must be a constant", null)]
+    [InlineData("class Known { [Synthetic.Type] $Value }\nenum Environment : string { Dev; Prod }\n", "line 2: 'string' is not a valid underlying type for enums", null)]
+    [InlineData("enum Tier { Basic }\ndata Plan { @{ Tier = [Tier]'Basic' } }\n", "line 2: The type Tier is not allowed in RestrictedLanguage mode or a Data section.", null)]
+    // An unknown type excuses only an error in the text that uses it, not others beside it.
+    [InlineData("param([ValidateRange([Synthetic.Limits]::Low,\n$n)][int]$Rank)\n", "line 2: Attribute argument must be a constant", null)]
+    [InlineData("class Item { }\nfunction Get-Plan { param([ValidateSet([Item[]]::Length)][string]$Name) }\n", "line 2: Attribute argument must be a constant", null)]
+    // PowerShell knows this type, whose name starts with a keyword the parser may not see.
+    [InlineData("param([ValidateSet([System.Management.Automation.Language.ConfigurationDefinitionAst]::Name)] $Name)\n", "line 1: Attribute argument must be a constant or a script block.", null)]
+    [InlineData("<#\nUsing the wrong quote broke this script.\n#>\nWrite-Host \"\nUsing it\n\"\nWrite-Host 'open\n", "line 7: The string is missing the terminator: '.", null)]
     public async Task PowerShellScriptsThatDoNotParseAreReturnedForCorrection(string content, string error, string? hint)
     {
         var tool = new ScriptTools(101).Create().Single();
@@ -80,17 +97,87 @@ public sealed class ArtifactTests
     [Theory]
     [InlineData("#Requires -Modules Az.Accounts\nusing namespace System.Net\nparam([string]$Folder = '.')\n$path = (Get-Item -LiteralPath $Folder).FullName\nGet-AzVM | ForEach-Object { Write-Host \"V\u00E9rifier l\u2019envoi de $($_.Name)\" }\n")]
     [InlineData("class Finding : Synthetic.Module.Type { [string]$Name }\n")]
-    public void PowerShellScriptsThatParsePass(string content) => Assert.Null(PowerShellSyntax.Error(content));
+    [InlineData("#Requires -Modules Az.Accounts\nusing namespace System.Collections.Generic   # for List[T]\nusing namespace System.Text <# for StringBuilder #>\n\n[CmdletBinding(SupportsShouldProcess)]\nparam([string]$Name)\n$list = [List[string]]::new()\n")]
+    [InlineData("Invoke-Command -ComputerName $Name -ScriptBlock { $using:configuration; \"$using:name $(${using:name})\"; Get-Item @using:arguments }\nWrite-Host \"using module and configuration are words\"\n")]
+    [InlineData("$note = \"| `Using reservations` | yes |\"\n")]
+    // Types from a module only the user's machine has, with the follow-on errors PowerShell reports for them.
+    [InlineData("[Synthetic.Module.Attr()] class Finding { [Synthetic.Attr()] [string] $Name; [Synthetic.Attr()] [void] Send() { } }\n[Synthetic.Attr()] enum Level { Low }\n")]
+    [InlineData("param([Parameter(ParameterSetName = [Synthetic.Sets]::One)][string]$Name)\nclass Finding { [ValidateRange([Synthetic.Limits]::Low, 5)][int]$Rank }\nenum Level : Synthetic.Number { Low }\n[DscResource()] class Setting : Synthetic.Base { [Setting] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("param([ValidateRange((\n[Synthetic.Limits]::Low -bor [Synthetic.Limits]::High), 5)][int]$Rank)\n")]
+    [InlineData("class Shared : Synthetic.Base { }\n[DscResource()] class Setting : Shared { [Setting] Get() { return $this } }\n[DscResource()] class Rule { [DscProperty(Key)] [Synthetic.Kind] $Key; [Rule] Get() { return $this } [void] Set() { } [bool] Test() { return $true } }\n")]
+    [InlineData("param([ValidateSet([Synthetic.Tier]'Basic', [Synthetic.Tier]'Standard')][string]$Tier)\ndata Plan { @{ Tier = [Synthetic.Tier]'Basic'; Others = [Synthetic.Tier[]]('Basic', 'Standard') } }\n")]
+    [InlineData("function One { enum Mode { Open } }\nfunction Two { param([ValidateRange([Mode]::Open, 5)][int]$Rank) }\n")]
+    // The rules for a DSC resource class depend on its base classes and attributes, so they are never judged here.
+    [InlineData("[DscResource()] class Setting { [DscProperty(Key)] [Synthetic.Kind[]] $Key; [Setting] Get() { return $this } }\n")]
+    // The parser may not see either keyword, so it does not find these members of types it knows.
+    [InlineData("param([ValidateSet([System.Management.Automation.Language.TokenKind]::Using)] $Kind, [ValidateSet([System.Management.Automation.Language.TokenKind]::Configuration)] $Other)\nenum Kind { A = [System.Management.Automation.Language.TokenKind]::Using }\n")]
+    [InlineData("class ConfigurationItem { [string] $Name; ConfigurationItem([string] $name) { $this.Name = $name } }\nfunction Get-Item1 { param([ConfigurationItem] $UsingItem) $configuration_1 = $UsingItem; $configuration_1 }\n")]
+    public async Task PowerShellScriptsThatParsePass(string content) =>
+        Assert.Empty(await PowerShellSyntax.CheckAsync(content, TimeSpan.FromSeconds(60), default) ?? throw new InvalidOperationException("The script was not checked."));
 
-    // The parser itself opens a used module and loads DSC resources, and nested brackets make it slow, so such content is
-    // delivered unchecked: each case below is invalid and would otherwise be reported.
+    // While it only parses, PowerShell opens a used module or assembly and loads a configuration's resources. No placement
+    // may get either keyword to the parser, and a check for them at the start of a line missed all of these.
+    [Theory]
+    [InlineData("using module ./synthetic.psm1")]
+    [InlineData("using namespace System.Net; using module ./synthetic.psm1")]
+    [InlineData("<# a #> <# b #> USING `\n assembly ./synthetic.dll")]
+    [InlineData("# note\rusing module ./synthetic.psm1")]
+    [InlineData("using namespace System.Net <# note #>; using module @{ ModuleName = 'synthetic'; ModuleVersion = '1.0' }")]
+    [InlineData("Write-Host ok; configuration Synthetic { Import-DscResource -ModuleName synthetic }")]
+    [InlineData("[Synthetic()] Configuration Synthetic { Node localhost { } }")]
+    [InlineData("if ($true) { & { configuration Synthetic { Import-DscResource -ModuleName synthetic } } }")]
+    [InlineData("configuration namespace Synthetic\n{}")]
+    [InlineData("using namespace System.Net\nWrite-Host $using:name\nusing `\n module ./synthetic.psm1")]
+    [InlineData("Write-Host 'open; \"$(using module ./synthetic.psm1)\"")]
+    [InlineData("$configurationA = 1; configuration`\n Synthetic { }; configuration\u00C4 { }; using1 module ./a.psm1; using<# note #> module ./synthetic.psm1")]
+    public void PowerShellNeverLoadsAnythingWhileParsing(string content)
+    {
+        string?[] parsed = [PowerShellSyntax.Neutralize(content), PowerShellSyntax.Checkable(content)];
+        foreach (var text in parsed.OfType<string>())
+        {
+            Assert.Empty(Parser.ParseInput(text, out _, out _)
+                .FindAll(node => node is ConfigurationDefinitionAst or UsingStatementAst { UsingStatementKind: not UsingStatementKind.Namespace }, true));
+            Assert.Equal(content.Length, text.Length);
+        }
+    }
+
+    // PowerShell's rules for the $using: scope and "using namespace" only apply when it sees those words again.
+    [Theory]
+    [InlineData("using namespace System.Net; Using Namespace System.Text\n& { \"é $using:a $(${Using:b} + \"$using:c\")\"; Get-Item @using:d; $using:e[0] }\n")]
+    [InlineData("Invoke-Command { @\"\n$using:a and $($using:b)\n\"@ }\n")]
+    public void PowerShellSeesTheUsesThatLoadNothing(string content) => Assert.Equal(content, PowerShellSyntax.Checkable(content));
+
+    // Without its module or resources such a script cannot be judged: these are invalid and would otherwise be reported.
     [Theory]
     [InlineData("using module ./synthetic.psm1\nWrite-Host 'open\n")]
-    [InlineData("# note\n<# block #> using namespace System.Net\nUSING `\n assembly ./synthetic.dll\nWrite-Host 'open\n")]
-    [InlineData("Write-Host ok; configuration Synthetic { Import-DscResource -ModuleName ./synthetic }\nWrite-Host 'open\n")]
-    [InlineData(null)]
-    public void PowerShellContentThatLoadsOrStallsTheParserIsNotParsed(string? content) =>
-        Assert.Null(PowerShellSyntax.Error(content ?? string.Concat(Enumerable.Repeat("\"$(", 5_000))));
+    [InlineData("configuration Synthetic { Import-DscResource -ModuleName ./synthetic }\nWrite-Host 'open\n")]
+    [InlineData("using namespace 'System.Text'\n[CmdletBinding()]\nparam([string]$Name)\n")]
+    [InlineData("<# note #> using module ./synthetic.psm1\n[CmdletBinding()]\nparam([string]$Name)\n")]
+    [InlineData("[DscLocalConfigurationManager()] configuration Synthetic { Node localhost { } }\n")]
+    [InlineData("# note\rusing module ./synthetic.psm1\r[CmdletBinding()]\rparam([string]$Name)\r")]
+    // Valid as written, but the check's own spelling would give two names one form.
+    [InlineData("param($using, $usinq)\n")]
+    [InlineData("@{ Configuration = 1; ConfiguratioQ = 2 }\n")]
+    // Windows PowerShell and Azure Automation run workflows; PowerShell 7's parser refuses them.
+    [InlineData("workflow Stop-Vms { foreach -parallel ($vm in $vms) { inlineScript { Stop-AzVM -Name $using:vm } } }\n")]
+    public async Task PowerShellScriptsThatCannotBeJudgedHereAreDeliveredUnchecked(string content) =>
+        Assert.Null(await PowerShellSyntax.ErrorAsync(content, default));
+
+    // The parser's time grows with the square of the nesting. The check used to stop waiting while the parser ran on.
+    // This depth takes it several seconds; from about 6,500 it can reach its memory limit and end by itself instead.
+    [Fact]
+    public async Task AScriptThatStallsTheParserIsStoppedWithItsProcess()
+    {
+        var stalling = string.Concat(Enumerable.Repeat("\"$(", 5_000));
+        var watch = Stopwatch.StartNew();
+        Assert.Null(await PowerShellSyntax.CheckAsync(stalling, TimeSpan.FromSeconds(1), default));
+        Assert.InRange(watch.Elapsed.TotalSeconds, 0.9, 20);
+
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => PowerShellSyntax.CheckAsync(stalling, TimeSpan.FromSeconds(60), stop.Token));
+        // Both slots are free again, so a normal script is still checked.
+        Assert.Empty(await PowerShellSyntax.CheckAsync("Write-Host 'ready'\n", TimeSpan.FromSeconds(60), default) ?? throw new InvalidOperationException("The script was not checked."));
+    }
 
     [Theory]
     [InlineData("Write-Host \"Pr\u00EAt\"\n", true)]

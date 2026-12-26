@@ -60,6 +60,9 @@ internal static partial class EvidenceInspector
             && records.ValueKind == JsonValueKind.Array
             && table.TryGetProperty("nextLink", out var next) && next.ValueKind == JsonValueKind.String
             && !string.IsNullOrWhiteSpace(next.GetString())) return true;
+        if (element.TryGetProperty("EnumerationResults", out var listing) && listing.ValueKind == JsonValueKind.Object
+            && listing.TryGetProperty("NextMarker", out var marker) && marker.ValueKind == JsonValueKind.String
+            && !string.IsNullOrWhiteSpace(marker.GetString())) return true;
         if (element.TryGetProperty("$skipToken", out var token) && token.ValueKind == JsonValueKind.String
             && !string.IsNullOrWhiteSpace(token.GetString())) return true;
         if (!element.TryGetProperty("resultTruncated", out var truncated)) return false;
@@ -70,6 +73,46 @@ internal static partial class EvidenceInspector
             && element.TryGetProperty("count", out var count) && count.ValueKind == JsonValueKind.Number
             && total.TryGetInt64(out var totalRows) && count.TryGetInt64(out var rows) && rows < totalRows;
     }
+
+    /// <summary>
+    /// Whether a response says that it is itself incomplete: in the host's notice about cut text, at its root or in an object
+    /// around its results, or for one of several sources listed there. The items of any other list are data, so a resource with
+    /// a "complete" column says nothing about the read.
+    /// </summary>
+    internal static bool SaysIncomplete(string response)
+    {
+        var (head, body) = ResponseShaper.SplitPreamble(response);
+        if (head.StartsWith("HTTP 202 ", StringComparison.Ordinal) || head.Contains("(PARTIAL RESULT: ", StringComparison.Ordinal)
+            || body.Contains("\n[PARTIAL RESULT: ", StringComparison.Ordinal)) return true;
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            return IsRunning(document.RootElement) || IsMarked(document.RootElement);
+        }
+        catch (JsonException) { return false; }
+
+        static bool IsMarked(JsonElement element) => element.ValueKind == JsonValueKind.Object
+            && (IncompletePage(element) || element.EnumerateObject().Any(property => property.Name switch
+            {
+                "complete" => property.Value.ValueKind == JsonValueKind.False,
+                "partial" => property.Value.ValueKind == JsonValueKind.True,
+                "status" or "outcome" => property.Value.ValueKind == JsonValueKind.String && IsUnfinished(property.Value.GetString()),
+                _ => HoldsCoverage(property.Name) && (IsMarked(property.Value)
+                    || property.Name != "rows" && property.Value.ValueKind == JsonValueKind.Array && property.Value.EnumerateArray().Any(IsMarked)),
+            }));
+    }
+
+    // An operation status URL answers 200 with the state at its root until the operation ends. Only the root is read:
+    // the same word in a row is the state of that resource.
+    private static bool IsRunning(JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object && root.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.String
+        && status.GetString()!.ToUpperInvariant() is "INPROGRESS" or "RUNNING" or "ACCEPTED";
+
+    private static bool IsUnfinished(string? state) =>
+        state is "accepted" or "inProgress" or "dispatching" or "unknown" or "partial" or "ambiguous" or "missing";
+
+    private static bool HoldsCoverage(string name) =>
+        name is "_finops" or "sourceEvidence" or "results" or "resolution" or "coverage" or "rows" or "result" or "body";
 
     internal static (bool Success, bool Fresh, bool Partial) Inspect(string text)
     {
@@ -107,9 +150,9 @@ internal static partial class EvidenceInspector
                 if (property.Name is "status" or "outcome" && value.ValueKind == JsonValueKind.String)
                 {
                     if (value.GetString() is "failed" or "cancelled") success = false;
-                    if (value.GetString() is "accepted" or "inProgress" or "dispatching" or "unknown" or "partial" or "ambiguous" or "missing") partial = true;
+                    if (IsUnfinished(value.GetString())) partial = true;
                 }
-                if (property.Name is "_finops" or "sourceEvidence" or "results" or "resolution" or "coverage" or "rows" or "result" or "body") Visit(value);
+                if (HoldsCoverage(property.Name)) Visit(value);
             }
         }
 
@@ -123,6 +166,7 @@ internal static partial class EvidenceInspector
             // name in API data is not a failure.
             if (document.RootElement.ValueKind == JsonValueKind.Object && document.RootElement.TryGetProperty("isError", out var isError)
                 && isError.ValueKind == JsonValueKind.True) success = false;
+            if (IsRunning(document.RootElement)) partial = true;
             Visit(document.RootElement);
         }
         catch (JsonException)

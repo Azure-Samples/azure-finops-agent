@@ -66,12 +66,29 @@ class SplitTests(unittest.TestCase):
         self.assertEqual([2], too_large)
         self.assertEqual([1, 3], [t["turn"] for part in parts for t in part["turns"]])
 
+    def test_a_turn_that_fits_without_all_the_background_is_still_rated(self):
+        long_answers = [turn(n, answer="long " * 1_000, context="[CONTEXT: signed in]") for n in range(1, 4)]
+        for room, expected in ((2_500, 2), (1_000, 0), (90, None)):
+            with self.subTest(room=room):
+                record = conversation("near", long_answers + [turn(4)])
+                bare = len(json.dumps(record | {"turns": [turn(4)]}, ensure_ascii=False))
+                record["turns"][3] = turn(4, filler=20_000 - bare - room)
+                parts, too_large = JUDGE.split_record(record, 20_000)
+                self.assertEqual([], too_large)
+                self.assertEqual([4], [t["turn"] for t in parts[-1]["turns"]])
+                self.assertLessEqual(len(json.dumps(parts[-1], ensure_ascii=False)), 20_000)
+                earlier = parts[-1].get("earlier")
+                self.assertEqual(expected, earlier and len(earlier["turns"]))
+                self.assertEqual(expected is not None, bool(earlier) and earlier["hostContext"] == "[CONTEXT: signed in]")
+
 
 class SummaryTests(unittest.TestCase):
-    def summarize(self, rows, manifest=(), too_large=None):
+    def summarize(self, rows, manifest=(), too_large=None, exported=()):
         with tempfile.TemporaryDirectory() as folder:
             export = Path(folder)
             (export / "conversations").mkdir()
+            for conversation in exported:
+                (export / "conversations" / f"{conversation}.json").write_text("{}", encoding="utf-8")
             for name, lines in (("ratings", rows), ("manifest", manifest)):
                 (export / f"{name}.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
             return JUDGE.summarize(export, too_large)
@@ -82,12 +99,30 @@ class SummaryTests(unittest.TestCase):
             verdict("long", 9, 9, {"number": 1, "of": 2, "firstTurn": 1, "lastTurn": 9}, problems=[slow]),
             verdict("long", 4, 1, {"number": 2, "of": 2, "firstTurn": 10, "lastTurn": 10}, "failed", [slow | {"turn": 10}]),
             verdict("short", 6),
-        ], too_large={"long": [11]})
-        self.assertEqual((2, 3, 1), (summary["rated"], summary["verdicts"], summary["turnsTooLargeToRate"]))
+        ])
+        self.assertEqual((2, 3, 0), (summary["rated"], summary["verdicts"], summary["notFullyRated"]))
         self.assertEqual(7.25, summary["meanScore"])
         self.assertEqual(2, sum(summary["histogram"].values()))
         self.assertEqual({"partial": 1, "fulfilled": 1}, summary["byClassification"])
         self.assertEqual((1, 2), tuple(summary["problemCategories"]["slow_or_inefficient"][key] for key in ("conversations", "problems")))
+
+    def test_a_conversation_counts_only_when_every_part_has_a_verdict(self):
+        first = verdict("long", 9, 9, {"number": 1, "of": 2, "firstTurn": 1, "lastTurn": 9})
+        summary = self.summarize([first, verdict("short", 6)])
+        self.assertEqual((1, 1, 2, 6), tuple(summary[key] for key in ("rated", "notFullyRated", "verdicts", "meanScore")))
+        self.assertEqual(["short"], [row["conversation"] for row in summary["lowest"]])
+
+    def test_a_conversation_with_a_turn_too_large_to_rate_is_left_out(self):
+        rated = [verdict("long", 9, 9, {"number": 1, "of": 2, "firstTurn": 1, "lastTurn": 9}),
+                 verdict("long", 9, 1, {"number": 2, "of": 2, "firstTurn": 11, "lastTurn": 11})]
+        summary = self.summarize([*rated, verdict("short", 6)], too_large={"long": [10]})
+        self.assertEqual((1, 1, 1, 6), tuple(summary[key] for key in ("rated", "notFullyRated", "turnsTooLargeToRate", "meanScore")))
+        summary = self.summarize([verdict("short", 6)], too_large={"long": [1, 2]}, exported=("long", "short"))
+        self.assertEqual((1, 1, 2, 6), tuple(summary[key] for key in ("rated", "notFullyRated", "turnsTooLargeToRate", "meanScore")))
+
+    def test_a_conversation_without_any_verdict_is_counted(self):
+        summary = self.summarize([verdict("short", 6)], exported=("failed", "short", "skipped"))
+        self.assertEqual((1, 2, 3), tuple(summary[key] for key in ("rated", "notFullyRated", "conversations")))
 
     def test_likely_probes_stay_in_the_mean_and_are_reported_apart(self):
         summary = self.summarize([verdict("probe", 10), verdict("person", 5)],

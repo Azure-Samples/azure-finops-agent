@@ -4,6 +4,7 @@ import html
 import io
 import json
 import math
+import re
 import sys
 
 
@@ -25,6 +26,30 @@ html[data-theme="dark"] {color-scheme:dark;--cp-bg:#3d3b3a;--cp-bg-elevated:#343
 CHART_TYPES = ("bar", "horizontal_bar", "line", "pie")
 PALETTE = ("#0f6cbd", "#c239b3", "#13a10e", "#ca5010", "#8764b8", "#038387", "#986f0b", "#d13438", "#5c2e91", "#e3008c", "#498205", "#4f6bed")
 MAX_TEXT = 4000
+INCOMPLETE = "Incomplete source read: rows may be missing"
+# Excel's limit for a cell, counted in UTF-16 units. openpyxl cuts a longer text without saying so.
+MAX_WORKBOOK_CELL = 32767
+# Characters XML cannot hold, such as the terminal colour codes in container logs.
+NOT_IN_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
+
+def workbook_text(value):
+    """The same data without the invisible characters a workbook cannot hold."""
+    if isinstance(value, str):
+        return NOT_IN_XML.sub("", value)
+    if isinstance(value, list):
+        return [workbook_text(item) for item in value]
+    if isinstance(value, dict):
+        return {key: workbook_text(item) for key, item in value.items()}
+    return value
+
+
+def workbook_length(cell):
+    return len(cell.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def fits_workbook(cell):
+    return not isinstance(cell, str) or len(cell) <= MAX_WORKBOOK_CELL // 2 or workbook_length(cell) <= MAX_WORKBOOK_CELL
 
 
 def check_text_and_chart(where, sheet):
@@ -244,6 +269,9 @@ def render(request):
     sheets = data["sheets"]
     if not isinstance(sheets, list) or not 1 <= len(sheets) <= 10:
         raise ValueError("Provide 1 to 10 sheets")
+    workbook_format = request["format"] == "xlsx"
+    if workbook_format:
+        sheets = workbook_text(sheets)
     total = 0
     for number, sheet in enumerate(sheets, 1):
         where = f"Sheet {number} ({sheet.get('name') or 'unnamed'})" if isinstance(sheet, dict) else f"Sheet {number}"
@@ -254,6 +282,8 @@ def render(request):
             raise ValueError(f"{where}: provide 1 to 50 named columns")
         if len(set(columns)) != len(columns):
             raise ValueError(f"{where}: column names must be unique")
+        if workbook_format and not all(fits_workbook(safe_cell(column)) for column in columns):
+            raise ValueError(f"{where}: a column name is longer than the {MAX_WORKBOOK_CELL:,} characters a workbook cell holds; shorten it")
         if not isinstance(rows, list):
             raise ValueError(f"{where}: rows must be a list of rows")
         for index, row in enumerate(rows, 1):
@@ -269,10 +299,13 @@ def render(request):
         for index, row in enumerate(rows, 1):
             for value in row:
                 try:
-                    safe_cell(value)
+                    if not fits_workbook(safe_cell(value)) and workbook_format:
+                        raise ValueError(f"a value has {workbook_length(safe_cell(value)):,} characters and a workbook cell holds {MAX_WORKBOOK_CELL:,}; create CSV or HTML, or have the query return only the fields the file needs")
                 except ValueError as error:
                     raise ValueError(f"{where}: row {index}: {error}") from None
         check_text_and_chart(where, sheet)
+    # The host names the sheets whose source it could not read completely; the model's data cannot set or clear this.
+    incomplete = set(request.get("incomplete") or [])
     format_name = request["format"]
     if format_name == "csv":
         if len(sheets) != 1:
@@ -281,8 +314,10 @@ def render(request):
             raise ValueError("CSV holds one table only; choose HTML or XLSX for a sheet's text or chart")
         buffer = io.StringIO(newline="")
         writer = csv.writer(buffer)
-        writer.writerow([safe_cell(value) for value in sheets[0]["columns"]])
-        writer.writerows([[safe_cell(value) for value in row] for row in sheets[0]["rows"]])
+        # CSV has no place for a note, so an extra last column carries the warning, in its header even without rows.
+        header, cell = ([INCOMPLETE], ["incomplete"]) if incomplete else ([], [])
+        writer.writerow([safe_cell(value) for value in sheets[0]["columns"]] + header)
+        writer.writerows([[safe_cell(value) for value in row] + cell for row in sheets[0]["rows"]])
         content = buffer.getvalue().encode("utf-8-sig")
     elif format_name == "xlsx":
         from openpyxl import Workbook
@@ -305,7 +340,8 @@ def render(request):
                 worksheet.column_dimensions[column[0].column_letter].width = min(48, max(14, max(len(str(cell.value or "")) for cell in column[:100]) + 2))
             if sheet.get("chart"):
                 add_excel_chart(worksheet, sheet)
-        notes = [(worksheet.title, sheet["text"]) for worksheet, sheet in zip(workbook.worksheets, sheets) if sheet.get("text")]
+        notes = [(worksheet.title, text) for number, (worksheet, sheet) in enumerate(zip(workbook.worksheets, sheets), 1)
+                 for text in (INCOMPLETE if number in incomplete else None, sheet.get("text")) if text]
         if notes:
             worksheet = workbook.create_sheet("Notes")
             worksheet.append(["Sheet", "Notes"])
@@ -327,7 +363,8 @@ def render(request):
         for number, sheet in enumerate(sheets, 1):
             headings = "".join(f'<th scope="col">{escape(column)}</th>' for column in sheet["columns"])
             rows = "".join("<tr>" + "".join(f"<td>{escape(value)}</td>" for value in row) + "</tr>" for row in sheet["rows"])
-            text = "".join(f'<p class="text">{escape(line)}</p>' for line in (sheet.get("text") or "").splitlines() if line.strip())
+            text = f'<p class="text"><strong>{INCOMPLETE}</strong></p>' if number in incomplete else ""
+            text += "".join(f'<p class="text">{escape(line)}</p>' for line in (sheet.get("text") or "").splitlines() if line.strip())
             figure = chart_svg(sheet, number) if sheet.get("chart") else ""
             sections.append(f'<section><h2>{escape(sheet.get("name", "Data"))}</h2>{text}{figure}<p class="count">{len(sheet["rows"])} rows</p><div class="table-scroll"><table><thead><tr>{headings}</tr></thead><tbody>{rows}</tbody></table></div></section>')
         content = ('''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -342,7 +379,7 @@ def render(request):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(render(json.loads(sys.stdin.read()))))
+        print(json.dumps(render(json.loads(sys.stdin.buffer.read()))))
     except ValueError as error:
         # The message names the sheet, row or limit to fix; it never echoes cell values.
         print(json.dumps({"ok": False, "error": f"Invalid report data: {error}"}))

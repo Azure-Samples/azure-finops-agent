@@ -551,7 +551,7 @@ function publicQueryTrace(trace) {
     return {
         source: trace.source,
         repeat: ["reprojected", "repeated"].includes(trace.repeat) ? trace.repeat : null,
-        phase: ["projection_failed", "preflight", "schema", "cached"].includes(trace.phase) ? trace.phase : null,
+        phase: ["projection_failed", "preflight", "schema", "partial", "cached"].includes(trace.phase) ? trace.phase : null,
     };
 }
 

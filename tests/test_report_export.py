@@ -68,6 +68,28 @@ class ReportTests(unittest.TestCase):
         sheet["chart"] = {"type": chart_type, "label": "name", "values": ["cost"], "title": "Cost by <name>"}
         return request
 
+    def test_a_value_longer_than_a_workbook_cell_is_refused_instead_of_cut(self):
+        def request(format_name, value):
+            return {"format": format_name, "data": {"sheets": [{"name": "Policies", "columns": ["Name", "Definitions"], "rows": [["a", "b"], ["c", value]]}]}}
+
+        # Excel counts an emoji as two characters.
+        for value, length in (("x" * 32768, "32,768"), ("\U0001f600" * 16384, "32,768"), ("=" + "x" * 32766, "32,768")):
+            with self.assertRaisesRegex(ValueError, rf"^Sheet 1 \(Policies\): row 2: a value has {length} characters and a workbook cell holds 32,767") as raised:
+                REPORT.render(request("xlsx", value))
+            self.assertNotIn(value[:5], str(raised.exception))
+        with self.assertRaisesRegex(ValueError, r"^Sheet 1 \(Policies\): a column name is longer than the 32,767 characters"):
+            REPORT.render({"format": "xlsx", "data": {"sheets": [{"name": "Policies", "columns": ["h" * 32768], "rows": [[1]]}]}})
+        workbook = load_workbook(io.BytesIO(base64.b64decode(REPORT.render(request("xlsx", "x" * 32767))["contentBase64"])))
+        self.assertEqual(32767, len(workbook["Policies"]["B3"].value))
+        self.assertIn("x" * 53061, base64.b64decode(REPORT.render(request("csv", "x" * 53061))["contentBase64"]).decode("utf-8-sig"))
+
+    def test_characters_a_workbook_cannot_hold_are_left_out(self):
+        sheet = {"name": "Logs\x07", "text": "From \x1b[1mlogs", "columns": ["Line\x00", "Cost"], "rows": [["\x1b[31mfail\ud800\tkept\n\u00e9", 1]],
+                 "chart": {"type": "bar", "title": "Cost\x0b", "label": "Line\x00", "values": ["Cost"]}}
+        workbook = load_workbook(io.BytesIO(base64.b64decode(REPORT.render({"format": "xlsx", "data": {"sheets": [sheet]}})["contentBase64"])))
+        self.assertEqual(["Line", "[31mfail\tkept\n\u00e9"], [workbook["Logs"]["A1"].value, workbook["Logs"]["A2"].value])
+        self.assertEqual("From [1mlogs", workbook["Notes"]["B2"].value)
+
     def test_html_draws_the_chart_as_static_svg_from_the_sheet_rows(self):
         for chart_type in ("bar", "horizontal_bar", "line", "pie"):
             content = base64.b64decode(REPORT.render(self.charted("html", chart_type))["contentBase64"]).decode("utf-8")
