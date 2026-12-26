@@ -30,7 +30,8 @@ test("an acceptance is named after the exact tree and every evaluation setting, 
     assert.equal(artifactName(tree, { ...configuration, UNRELATED: "x" }), name);
     assert.notEqual(artifactName("b".repeat(40), configuration), name);
     for (const setting of CONFIGURATION)
-        assert.notEqual(artifactName(tree, { ...configuration, [setting]: "changed" }), name, setting);
+        for (const value of ["changed", `${configuration[setting]} `])
+            assert.notEqual(artifactName(tree, { ...configuration, [setting]: value }), name, setting);
     assert.throws(() => artifactName(tree, { ...configuration, EVAL_JUDGE_MODEL: " " }), /EVAL_JUDGE_MODEL/);
     assert.throws(() => artifactName("HEAD", configuration), /git tree/);
     assert.equal(artifactName(tree, configuration, "started"), name.replace("accepted", "started"));
@@ -141,7 +142,7 @@ test("the lookup publishes the accepting run, and asks for a full evaluation on 
     };
     try {
         assert.equal(await find("accepted"), "run=77\n");
-        assert.match(await readFile(join(directory, "accepted", "summary.md"), "utf8"), /already accepted[\s\S]*actions\/runs\/77/);
+        assert.match(await readFile(join(directory, "accepted", "summary.md"), "utf8"), /already accepted[\s\S]*actions\/runs\/77[\s\S]*unstable any question that needed more than one answer/);
         assert.equal(await find("other-commit", { GITHUB_SHA: "c".repeat(40) }), "run=\n");
         assert.equal(await find("other-model", { EVAL_MODEL: "another" }), "run=\n");
         assert.equal(await find("unconfigured", { EVAL_MODEL: "" }), "run=\n");

@@ -42,8 +42,9 @@ export function artifactName(tree, environment, record = "accepted") {
     if (!RECORDS.includes(record)) throw new Error("Record a started or an accepted evaluation.");
     if (!treePattern.test(tree ?? "")) throw new Error("The candidate's git tree is unknown.");
     const values = CONFIGURATION.map((name) => {
-        const value = environment[name]?.trim() ?? "";
-        if (!value && !OPTIONAL.has(name)) throw new Error(`Required evaluation configuration missing: ${name}.`);
+        // Exactly as the evaluator receives it: a stray space changes what it sends, so it is another configuration.
+        const value = environment[name] ?? "";
+        if (!value.trim() && !OPTIONAL.has(name)) throw new Error(`Required evaluation configuration missing: ${name}.`);
         return [name, value];
     });
     // The tenant and subscription IDs in it make the digest unguessable, so the public name discloses none of the values.
@@ -86,7 +87,7 @@ export function reuseSummary(accepted, tree, environment) {
     const url = `${environment.GITHUB_SERVER_URL ?? "https://github.com"}/${environment.GITHUB_REPOSITORY}/actions/runs/${accepted.id}`;
     return `# 🟢 Live AI Deployment Gate · already accepted
 
-**PASS** · [Run ${accepted.id}](${url}) evaluated these exact files (git tree \`${tree}\`) with the same model, judge, reasoning effort, endpoint, identity and scope and accepted every question, so nothing was asked again. That run lists every question and answer check.
+**PASS** · [Run ${accepted.id}](${url}) evaluated these exact files (git tree \`${tree}\`) with the same model, judge, reasoning effort, endpoint, identity and scope and accepted every question, so nothing was asked again. That run lists every question and answer check, and marks as unstable any question that needed more than one answer.
 
 A changed file or setting, an acceptance older than seven days or a later evaluation that was not accepted runs the full evaluation. To evaluate this commit afresh, dispatch the **Live AI evaluation gate** workflow.
 `;
