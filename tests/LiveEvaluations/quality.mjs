@@ -17,6 +17,8 @@ import { GROUP_META, renderAnnotations, renderHtml, scoreboard } from "./report.
 import { CORE_STAGES, buildCoreSuite, buildExtendedSuite, extendedLane, stageTitle } from "./scenarios.mjs";
 import {
     COST_QUOTA_WINDOW_MS,
+    RERUN_ONCE,
+    SINGLE_RUN,
     assertCandidateRevision,
     diagnosticsRecipient,
     executeCase,
@@ -359,7 +361,7 @@ async function main() {
             // eval, and the workflow cancels the other stages, so a red run spends no more time or quota. A local run
             // with EVAL_FAIL_FAST=false runs every eval and retries a failed one once, to show flakiness.
             failFast: process.env.EVAL_FAIL_FAST !== "false",
-            retryFailed: process.env.EVAL_FAIL_FAST === "false",
+            sampling: process.env.EVAL_FAIL_FAST === "false" ? RERUN_ONCE : SINGLE_RUN,
             laneOf: extendedLane,
             throttleRetryQuietMs: COST_QUOTA_WINDOW_MS,
             encryptDiagnosticsTo,

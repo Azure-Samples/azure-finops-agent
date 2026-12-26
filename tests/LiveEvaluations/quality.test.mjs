@@ -53,6 +53,7 @@ import {
 import {
     COST_MANAGEMENT_LANE,
     LIVE_SUITE_SIZE,
+    RERUN_ONCE,
     buildCatalog,
     buildSuite,
     publishableResult,
@@ -527,7 +528,7 @@ test("with fail-fast off (EVAL_FAIL_FAST=false, a local full run), the extended 
                 environment: {},
                 laneOf: extendedLane,
                 failFast: false,
-                retryFailed: true,
+                sampling: RERUN_ONCE,
                 evaluate: (cases, rows, commit, hash) => evaluateQuality(cases, rows, commit, hash, { expected: extended, threshold: 0.5 }),
                 presentation: presentationFor(planned, 0.5, true),
                 onFinish: (rows, final) => { finished = { rows, final }; },
@@ -1053,8 +1054,13 @@ test("each scenario explains what it checks, what happened, what the judge score
         /; run twice: the first run failed \(a core part of the request was not answered\)\.$/);
     assert.match(happenedSentence({ ...info, attempts: 2, retriedAfter: { findings: [], throttled: true } }),
         /; run twice: the first run was refused by a service throttle\.$/);
-    const retriedRow = { ...row, failures: [], result: { ...row.result, attempts: 2, retriedAfter: { findings: ["missing_result"], throttled: false } } };
+    const retriedRow = { ...row, failures: [], attempts: 2, retriedAfter: { findings: ["missing_result"], throttled: false } };
     assert.match(renderLogLine({ index: 0, total: 1, scenario, row: retriedRow }), /↻ passed on its second run; run twice: the first run failed/);
+    const unstable = { attempts: 5, retriedAfter: { findings: ["missing_result"], throttled: false, rejections: 2 } };
+    assert.match(happenedSentence({ ...info, ...unstable }), /; run 5 times: 2 earlier runs failed \(a core part of the request was not answered\)\.$/);
+    // It does not block, but the run page warns about it.
+    const [warning] = renderAnnotations([scenario], [{ ...retriedRow, ...unstable }], { title: "T", accepted: true });
+    assert.match(warning, /^::warning title=🟡 Unstable.*::run 5 times: 2 earlier runs failed/);
     assert.match(judgeSentence(info), /^The judge rejected the answer: grounded ✅, complete ❌, efficiency ★★★★☆ 4\/5 \(1 avoidable call, 1 extra round, about 3 s of waste\)\.$/);
     const markdown = explainMarkdown(scenario, row, false);
     assert.match(markdown, /QueryAzure · cost · reprojected · projection_failed/);

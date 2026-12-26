@@ -45,6 +45,7 @@ jobs:
   # Starts with the regressions instead of after them; deploy still requires both.
   live-evaluations:
     permissions:
+      actions: read
       contents: read
       id-token: write
     uses: ./.github/workflows/live-evaluations.yml
