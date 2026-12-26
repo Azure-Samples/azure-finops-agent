@@ -1,9 +1,10 @@
-// Reuses an accepted live evaluation: node tests/LiveEvaluations/accepted-evaluation.mjs find | record accepted|rejected
+// Reuses an accepted live evaluation: node tests/LiveEvaluations/accepted-evaluation.mjs find | record started|accepted
 //
 // A release was judged twice, on its branch and again on main, although a merge of an up-to-date branch changes no file.
-// The second verdict tested chance rather than the candidate. After every full evaluation the gate records its verdict, as
-// an artifact named after the exact git tree and evaluation configuration; a later gate run of that same tree and
-// configuration takes an acceptance instead of asking every question again, unless a newer evaluation rejected it.
+// The second verdict tested chance rather than the candidate. The gate records the start of every full evaluation and,
+// when it passes, its acceptance, as artifacts named after the exact git tree and evaluation configuration; a later gate
+// run of that same tree and configuration takes the acceptance instead of asking every question again. An evaluation that
+// started later and was not accepted overrules it, also when that one never got to report its verdict.
 // Anything that cannot be confirmed means a full evaluation, never a pass.
 
 import { createHash } from "node:crypto";
@@ -13,8 +14,10 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-// Everything outside the source tree that decides what was evaluated and how it was judged.
+// Everything outside the source tree that decides what was evaluated, with whose access and how it was judged.
 export const CONFIGURATION = Object.freeze([
+    "EVAL_CLIENT_ID",
+    "EVAL_LOGIN_SUBSCRIPTION",
     "EVAL_MODEL_ENDPOINT",
     "EVAL_MODEL",
     "EVAL_JUDGE_MODEL",
@@ -33,10 +36,10 @@ const TRUSTED_WORKFLOWS = new Set(["main", "feature", "live-evaluations"].map((n
 
 const treePattern = /^[a-f0-9]{40}$/;
 
-export const VERDICTS = Object.freeze(["accepted", "rejected"]);
+export const RECORDS = Object.freeze(["started", "accepted"]);
 
-export function artifactName(tree, environment, verdict = "accepted") {
-    if (!VERDICTS.includes(verdict)) throw new Error("Record an accepted or a rejected evaluation.");
+export function artifactName(tree, environment, record = "accepted") {
+    if (!RECORDS.includes(record)) throw new Error("Record a started or an accepted evaluation.");
     if (!treePattern.test(tree ?? "")) throw new Error("The candidate's git tree is unknown.");
     const values = CONFIGURATION.map((name) => {
         const value = environment[name]?.trim() ?? "";
@@ -44,7 +47,7 @@ export function artifactName(tree, environment, verdict = "accepted") {
         return [name, value];
     });
     // The tenant and subscription IDs in it make the digest unguessable, so the public name discloses none of the values.
-    return `${verdict}-evaluation-${tree}-${createHash("sha256").update(JSON.stringify(values)).digest("hex")}`;
+    return `${record}-evaluation-${tree}-${createHash("sha256").update(JSON.stringify(values)).digest("hex")}`;
 }
 
 export function isTrustedRun(run, tree, repository) {
@@ -57,7 +60,10 @@ export function isTrustedRun(run, tree, repository) {
 
 async function newestTrusted({ name, tree, repository, get }) {
     const listed = await get(`/repos/${repository}/actions/artifacts?per_page=100&name=${encodeURIComponent(name)}`);
-    const candidates = (listed?.artifacts ?? [])
+    // A pull request can upload any number of artifacts under this name, which would push a trusted one off the page.
+    if (!Array.isArray(listed?.artifacts) || listed.total_count !== listed.artifacts.length)
+        throw new Error("The list of recorded evaluations is incomplete.");
+    const candidates = listed.artifacts
         .filter((artifact) => artifact?.name === name && artifact.expired === false &&
             Number.isInteger(artifact.workflow_run?.id) && Number.isFinite(Date.parse(artifact.created_at)))
         .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at));
@@ -69,20 +75,20 @@ async function newestTrusted({ name, tree, repository, get }) {
 }
 
 export async function findAcceptedRun({ tree, environment, repository, get }) {
-    const newest = (verdict) => newestTrusted({ name: artifactName(tree, environment, verdict), tree, repository, get });
+    const newest = (record) => newestTrusted({ name: artifactName(tree, environment, record), tree, repository, get });
     const accepted = await newest("accepted");
     if (!accepted) return null;
-    const rejected = await newest("rejected");
-    return rejected && Date.parse(rejected.createdAt) >= Date.parse(accepted.createdAt) ? null : accepted;
+    const started = await newest("started");
+    return started?.id === accepted.id && Date.parse(started.createdAt) <= Date.parse(accepted.createdAt) ? accepted : null;
 }
 
 export function reuseSummary(accepted, tree, environment) {
     const url = `${environment.GITHUB_SERVER_URL ?? "https://github.com"}/${environment.GITHUB_REPOSITORY}/actions/runs/${accepted.id}`;
     return `# 🟢 Live AI Deployment Gate · already accepted
 
-**PASS** · [Run ${accepted.id}](${url}) evaluated these exact files (git tree \`${tree}\`) with the same model, judge, reasoning effort, endpoint and scope and accepted every question, so nothing was asked again. That run lists every question and answer check.
+**PASS** · [Run ${accepted.id}](${url}) evaluated these exact files (git tree \`${tree}\`) with the same model, judge, reasoning effort, endpoint, identity and scope and accepted every question, so nothing was asked again. That run lists every question and answer check.
 
-A changed file or setting, an acceptance older than seven days or a newer rejection runs the full evaluation. To evaluate this commit afresh, dispatch the **Live AI evaluation gate** workflow.
+A changed file or setting, an acceptance older than seven days or a later evaluation that was not accepted runs the full evaluation. To evaluate this commit afresh, dispatch the **Live AI evaluation gate** workflow.
 `;
 }
 
@@ -109,7 +115,7 @@ async function candidateTree() {
     return { sha, tree };
 }
 
-async function main(command, verdict) {
+async function main(command, record) {
     const output = resolve(process.env.EVAL_OUTPUT_DIRECTORY ?? "TestResults/live-evaluations");
     const publish = async (line) => {
         if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `${line}\n`);
@@ -137,14 +143,14 @@ async function main(command, verdict) {
     }
     if (command === "record") {
         const { sha, tree } = await candidateTree();
-        const name = artifactName(tree, process.env, verdict ?? "");
-        const directory = resolve("TestResults/evaluation-verdict");
+        const name = artifactName(tree, process.env, record ?? "");
+        const directory = resolve("TestResults/evaluation-record");
         await mkdir(directory, { recursive: true });
-        await writeFile(join(directory, "verdict.json"), JSON.stringify({ verdict, sha, tree, run: process.env.GITHUB_RUN_ID ?? null }));
+        await writeFile(join(directory, "record.json"), JSON.stringify({ record, sha, tree, run: process.env.GITHUB_RUN_ID ?? null }));
         await publish(`name=${name}`);
         return;
     }
-    throw new Error("Use find, record accepted or record rejected.");
+    throw new Error("Use find, record started or record accepted.");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href)

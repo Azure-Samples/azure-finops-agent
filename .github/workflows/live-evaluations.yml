@@ -128,8 +128,24 @@ jobs:
           dotnet build tests/LiveEvaluations/LiveEvaluations.csproj --configuration Release --nologo
           node --test tests/LiveEvaluations/*.test.mjs
 
+      # Recorded before the first question, so an evaluation that fails, breaks or cannot report its verdict still overrules
+      # an older acceptance of the same source.
+      - name: Name the start of this evaluation after the exact source and configuration
+        id: started
+        if: steps.reuse.outputs.run == ''
+        run: node tests/LiveEvaluations/accepted-evaluation.mjs record started
+
+      - name: Record that this evaluation started
+        if: steps.reuse.outputs.run == ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.started.outputs.name }}
+          path: TestResults/evaluation-record/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
       - name: Execute every live question and require every one to be accepted
-        id: suite
         if: steps.reuse.outputs.run == ''
         timeout-minutes: 300
         run: node tests/LiveEvaluations/suite.mjs
@@ -139,19 +155,18 @@ jobs:
         if: success()
         run: node infra/scripts/feature-slot.mjs evaluation-output
 
-      # Only a full evaluation is recorded, so reusing an acceptance never extends its seven days. A rejection is recorded
-      # too: it overrules an older acceptance of the same source.
-      - name: Record this evaluation's verdict for the exact source and configuration
-        id: record
-        if: ${{ !cancelled() && (steps.suite.outcome == 'success' || steps.suite.outcome == 'failure') }}
-        run: node tests/LiveEvaluations/accepted-evaluation.mjs record ${{ job.status == 'success' && 'accepted' || 'rejected' }}
+      # Only a full evaluation is recorded, so reusing an acceptance never extends its seven days.
+      - name: Name this acceptance after the exact source and configuration
+        id: acceptance
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
+        run: node tests/LiveEvaluations/accepted-evaluation.mjs record accepted
 
-      - name: Keep the verdict for a later run of the same source
-        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+      - name: Keep the acceptance for a later run of the same source
+        if: ${{ success() && steps.reuse.outputs.run == '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.record.outputs.name }}
-          path: TestResults/evaluation-verdict/
+          name: ${{ steps.acceptance.outputs.name }}
+          path: TestResults/evaluation-record/
           if-no-files-found: error
           overwrite: true
           retention-days: 7

@@ -362,10 +362,12 @@ export function validateResult(scenario, result, exitCode, sha, suiteHash) {
         for (const name of scenario.requiredTools)
             if (!result.tools.some((tool) => tool?.name === name))
                 failures.push(`Required tool missing: ${name}.`);
+    }
+    // Checked whatever else is wrong with the tool list: a run with a forbidden call may never be asked again.
+    if (Array.isArray(result.tools))
         for (const name of scenario.forbiddenTools)
             if (result.tools.some((tool) => tool?.name === name))
                 failures.push(`Forbidden tool called: ${name}.`);
-    }
     if (!Array.isArray(result.errors) || result.errors.length)
         failures.push("Run contains errors.");
     if (!Array.isArray(result.reasons) || (result.reasons.length && !onlyInefficient))
@@ -961,6 +963,7 @@ export async function runCases(
                 if (failedFast || systemic) return;
                 await renewLane();
                 controller.signal.throwIfAborted();
+                if (failedFast || systemic) return;
                 const resultPath = resolve(captureDirectory, `${scenario.id}.json`);
                 const runAttempt = async () => {
                     mark("running a case");
@@ -1049,6 +1052,8 @@ export async function runCases(
                         controller.signal.throwIfAborted();
                         await renewLane();
                         controller.signal.throwIfAborted();
+                        // Another lane may have stopped the suite meanwhile; one more run could not change its verdict.
+                        if (failedFast || systemic) break;
                         run = await runAttempt();
                     } catch (error) {
                         // The suite is stopping; the runs this case already had stay on record.

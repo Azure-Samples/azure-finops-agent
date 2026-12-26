@@ -33,8 +33,8 @@ test("an acceptance is named after the exact tree and every evaluation setting, 
         assert.notEqual(artifactName(tree, { ...configuration, [setting]: "changed" }), name, setting);
     assert.throws(() => artifactName(tree, { ...configuration, EVAL_JUDGE_MODEL: " " }), /EVAL_JUDGE_MODEL/);
     assert.throws(() => artifactName("HEAD", configuration), /git tree/);
-    assert.equal(artifactName(tree, configuration, "rejected"), name.replace("accepted", "rejected"));
-    assert.throws(() => artifactName(tree, configuration, "skipped"), /accepted or a rejected/);
+    assert.equal(artifactName(tree, configuration, "started"), name.replace("accepted", "started"));
+    assert.throws(() => artifactName(tree, configuration, "skipped"), /started or an accepted/);
 });
 
 test("only a gate run of this repository on the same tree is believed", () => {
@@ -51,38 +51,56 @@ test("only a gate run of this repository on the same tree is believed", () => {
     assert.equal(isTrustedRun(undefined, tree, repository), false);
 });
 
-test("expired, renamed and untrusted acceptances are skipped", async () => {
-    const name = artifactName(tree, configuration);
-    const artifact = (id, overrides = {}) => ({ name, expired: false, created_at: "2026-12-26T00:00:00Z", workflow_run: { id }, ...overrides });
-    const runs = { 3: trusted({ event: "pull_request" }), 4: trusted() };
-    const asked = [];
-    const get = async (path) => {
+const recorded = (record, id, time, overrides = {}) => ({
+    name: artifactName(tree, configuration, record), expired: false, created_at: `2026-12-24T${time}:00Z`, workflow_run: { id }, ...overrides,
+});
+const listing = (artifacts, total = artifacts.length) => ({ total_count: total, artifacts });
+// Answers the lookup from the recorded artifacts; a run without an entry in `runs` is one of this repository's own gate runs.
+const lookup = (accepted, started, runs = {}, asked = []) => findAcceptedRun({
+    tree, environment: configuration, repository,
+    get: async (path) => {
         asked.push(path);
-        if (path.includes("name=rejected")) return { artifacts: [] };
-        if (path.includes("/artifacts?"))
-            return { artifacts: [artifact(1, { expired: true }), artifact(2, { name: `${name}0` }), artifact(3), artifact(4)] };
-        return runs[path.split("/").at(-1)];
-    };
-    assert.deepEqual(await findAcceptedRun({ tree, environment: configuration, repository, get }), { id: 4, createdAt: "2026-12-26T00:00:00Z" });
-    assert.deepEqual(asked.slice(1, 3), [3, 4].map((id) => `/repos/${repository}/actions/runs/${id}`));
-    delete runs[4];
-    assert.equal(await findAcceptedRun({ tree, environment: configuration, repository, get }), null);
+        const answer = (list) => Array.isArray(list) ? listing(list) : list;
+        if (path.includes("name=accepted")) return answer(accepted);
+        if (path.includes("name=started")) return answer(started);
+        const id = path.split("/").at(-1);
+        return Object.hasOwn(runs, id) ? runs[id] : trusted();
+    },
 });
 
-test("a newer trusted rejection of the same source overrules its acceptance", async () => {
-    const artifact = (verdict, id, day) => ({
-        name: artifactName(tree, configuration, verdict), expired: false, created_at: `2026-12-${day}T00:00:00Z`, workflow_run: { id },
-    });
-    const find = (accepted, rejected, runs = {}) => findAcceptedRun({
-        tree, environment: configuration, repository,
-        get: async (path) => path.includes("name=accepted") ? { artifacts: accepted }
-            : path.includes("name=rejected") ? { artifacts: rejected }
-                : runs[path.split("/").at(-1)] ?? trusted(),
-    });
-    const accepted = artifact("accepted", 1, 24);
-    assert.equal((await find([accepted], [artifact("rejected", 2, 23)]))?.id, 1, "accepted again after the rejection");
-    assert.equal(await find([accepted], [artifact("rejected", 2, 25)]), null);
-    assert.equal((await find([accepted], [artifact("rejected", 2, 25)], { 2: trusted({ event: "pull_request" }) }))?.id, 1);
+test("expired, renamed and untrusted acceptances are skipped", async () => {
+    const accepted = [
+        recorded("accepted", 1, "10:00", { expired: true }),
+        recorded("accepted", 2, "10:00", { name: `${artifactName(tree, configuration)}0` }),
+        recorded("accepted", 3, "10:00"),
+        recorded("accepted", 4, "10:00"),
+    ];
+    const started = [recorded("started", 4, "09:00")];
+    const pullRequest = trusted({ event: "pull_request" });
+    const asked = [];
+    assert.deepEqual(await lookup(accepted, started, { 3: pullRequest }, asked), { id: 4, createdAt: "2026-12-24T10:00:00Z" });
+    assert.deepEqual(asked.slice(1, 3), [3, 4].map((id) => `/repos/${repository}/actions/runs/${id}`));
+    assert.equal(await lookup(accepted, started, { 3: pullRequest, 4: undefined }), null);
+});
+
+test("an evaluation that started after the acceptance overrules it, even when it never reported a verdict", async () => {
+    const accepted = [recorded("accepted", 1, "10:00")];
+    const own = recorded("started", 1, "09:00");
+    assert.equal((await lookup(accepted, [own]))?.id, 1);
+    assert.equal((await lookup(accepted, [recorded("started", 2, "08:00"), own]))?.id, 1, "accepted after an earlier rejection");
+    assert.equal(await lookup(accepted, [own, recorded("started", 2, "11:00")]), null);
+    assert.equal(await lookup(accepted, [own, recorded("started", 1, "11:00")]), null, "a later attempt of the same run");
+    assert.equal(await lookup(accepted, []), null, "an acceptance whose start is unknown");
+    assert.equal(await lookup(accepted, [recorded("started", 2, "08:00")]), null, "only another run's start is known");
+    assert.equal((await lookup(accepted, [own, recorded("started", 2, "11:00")], { 2: trusted({ event: "pull_request" }) }))?.id, 1);
+});
+
+test("a list that does not show every record is never used, because the missing one may overrule the acceptance", async () => {
+    const accepted = [recorded("accepted", 1, "10:00")];
+    const started = [recorded("started", 1, "09:00")];
+    await assert.rejects(lookup(accepted, listing(started, 101)), /incomplete/);
+    await assert.rejects(lookup(listing(accepted, 101), started), /incomplete/);
+    await assert.rejects(lookup(accepted, {}), /incomplete/);
 });
 
 test("the lookup publishes the accepting run, and asks for a full evaluation on any doubt", async () => {
@@ -92,9 +110,11 @@ test("the lookup publishes the accepting run, and asks for a full evaluation on 
     let status = 200;
     const server = createServer((request, response) => {
         response.writeHead(status, { "content-type": "application/json" });
-        response.end(JSON.stringify(request.url.includes("name=rejected") ? { artifacts: [] } : request.url.includes("/artifacts?")
-            ? { artifacts: [{ name, expired: false, created_at: "2026-12-26T00:00:00Z", workflow_run: { id: 77 } }] }
-            : trusted({ head_commit: { tree_id: headTree } })));
+        const asked = new URL(request.url, "http://localhost").searchParams.get("name");
+        const known = [name, artifactName(headTree, configuration, "started")].includes(asked)
+            ? [{ name: asked, expired: false, created_at: "2026-12-26T00:00:00Z", workflow_run: { id: 77 } }] : [];
+        response.end(JSON.stringify(request.url.includes("/artifacts?")
+            ? listing(known) : trusted({ head_commit: { tree_id: headTree } })));
     });
     await new Promise((done) => server.listen(0, "127.0.0.1", done));
     const directory = await mkdtemp(join(tmpdir(), "finops-accepted-"));
@@ -133,7 +153,7 @@ test("the lookup publishes the accepting run, and asks for a full evaluation on 
     }
 });
 
-test("the gate skips its questions only for an acceptance found for its callers, and records every full evaluation's verdict", async () => {
+test("the gate skips its questions only for an acceptance found for its callers, and records every full evaluation before its first question", async () => {
     const workflow = await readFile(new URL("../../.github/workflows/live-evaluations.yml", import.meta.url), "utf8");
     const step = (name) => {
         const start = workflow.indexOf(`- name: ${name}`);
@@ -143,12 +163,18 @@ test("the gate skips its questions only for an acceptance found for its callers,
     };
     assert.match(step("Look for an accepted evaluation"), /id: reuse\n\s+if: \$\{\{ !contains\(github\.workflow_ref, '\/live-evaluations\.yml@'\) \}\}/);
     assert.match(step("Execute every live question"), /if: steps\.reuse\.outputs\.run == ''\n/);
-    assert.match(step("Execute every live question"), /id: suite\n/);
-    // A reused acceptance skips the suite, so it is never recorded again; anything but a pass is recorded as a rejection.
-    const record = step("Record this evaluation's verdict");
-    assert.match(record, /id: record\n\s+if: \$\{\{ !cancelled\(\) && \(steps\.suite\.outcome == 'success' \|\| steps\.suite\.outcome == 'failure'\) \}\}\n/);
-    assert.match(record, /record \$\{\{ job\.status == 'success' && 'accepted' \|\| 'rejected' \}\}\n/);
-    assert.match(step("Keep the verdict"), /if: \$\{\{ !cancelled\(\) && steps\.record\.outcome == 'success' \}\}\n/);
+    // Recorded before the first question, so an evaluation that cannot report its verdict still overrules an older acceptance.
+    assert.match(step("Name the start of this evaluation"), /id: started\n\s+if: steps\.reuse\.outputs\.run == ''\n\s+run: .* record started\n/);
+    const marker = step("Record that this evaluation started");
+    assert.match(marker, /if: steps\.reuse\.outputs\.run == ''\n[\s\S]*name: \$\{\{ steps\.started\.outputs\.name \}\}/);
+    assert.ok(workflow.indexOf(marker) < workflow.indexOf(step("Execute every live question")));
+    // A reused acceptance is never recorded again, and only a job without a failed step records one.
+    const accepted = /if: \$\{\{ success\(\) && steps\.reuse\.outputs\.run == '' \}\}\n/;
+    assert.match(step("Name this acceptance"), accepted);
+    assert.match(step("Name this acceptance"), /id: acceptance\n[\s\S]* record accepted\n/);
+    assert.match(step("Keep the acceptance"), accepted);
+    assert.match(step("Keep the acceptance"), /name: \$\{\{ steps\.acceptance\.outputs\.name \}\}/);
+    assert.ok(workflow.indexOf("record accepted") > workflow.indexOf("node tests/LiveEvaluations/suite.mjs"));
     // The deployment jobs read the evaluated contract from this step in both cases, for this run's own commit.
     assert.match(step("Export successfully evaluated model contract"), /id: accepted\n\s+if: success\(\)\n/);
     for (const name of ["main", "feature"]) {

@@ -1348,7 +1348,7 @@ test("with one re-run, a throttled case that still fails after its single retry 
 
 // Since 26 December 2026 (it replaces "a failed case is final"): a rejected question is asked again, unchanged, until three
 // later answers are accepted or three in all are rejected. See docs/agent-reliability.md for why and what it costs.
-async function runGate(planned, rejects, options = {}) {
+async function runGate(planned, rejects, { renew = async () => {}, ...options } = {}) {
     const directory = await createDirectory();
     const runs = new Map();
     try {
@@ -1373,7 +1373,7 @@ async function runGate(planned, rejects, options = {}) {
                     await writeFile(path, JSON.stringify(result));
                     return rejection ? 1 : 0;
                 },
-                async () => {}, false, 0,
+                renew, false, 0,
                 { sampling: MAJORITY_OF_FIVE, maxFirstRejections: SYSTEMIC_FIRST_REJECTIONS, ...options },
             );
         } catch (caught) {
@@ -1435,6 +1435,8 @@ test("a forbidden tool call or another case's result is final, also after an acc
     assert.ok(later.report.results[0].failures.some((failure) => failure.startsWith("Forbidden tool called:")));
     const quality = await runGate([scenario], (_, run) => run === 1 && { change: forbidden }, { sampling: RERUN_ONCE });
     assert.deepEqual(quality.runs, [2], "final failures belong to the gate's rule only");
+    const miscounted = await runGate([scenario], () => ({ change: (result) => { forbidden(result); result.toolCount++; } }));
+    assert.deepEqual(miscounted.runs, [1], "a tool list that is wrong in another way does not hide the forbidden call");
     const foreign = await runGate([scenario], () => ({ change: (result) => { result.sha = "d".repeat(40); } }));
     assert.deepEqual(foreign.runs, [1]);
 });
@@ -1467,6 +1469,33 @@ test("a question still undecided when another lane stops the gate stays rejected
         report.results.find((row) => row.id === slow.id).failures,
         ["A rejected first run was not resolved before the suite stopped."],
     );
+});
+
+test("a stopped suite asks nothing more in a lane that was renewing its sign-in", async () => {
+    const [first, second, fast] = cases;
+    const lanes = { [first.id]: "slow", [second.id]: "slow", [fast.id]: "fast" };
+    // The slow lane is renewing before a re-ask (its first question was rejected) or before its next question (accepted).
+    for (const slowRejected of [true, false]) {
+        let renewals = 0;
+        let slowRenewing;
+        const renewing = new Promise((done) => { slowRenewing = done; });
+        const { runs } = await runGate([first, second, fast], async (scenario) => {
+            if (scenario === fast) {
+                await renewing;
+                return {};
+            }
+            return slowRejected && {};
+        }, {
+            environment: {}, laneOf: (scenario) => lanes[scenario.id], maxFirstRejections: slowRejected ? 2 : 1,
+            renew: async () => {
+                // One renewal per lane starts its first question; the third belongs to the slow lane.
+                if (++renewals < 3) return;
+                slowRenewing();
+                await delay(100); // the other lane's rejection stops the gate meanwhile
+            },
+        });
+        assert.deepEqual(runs, [1, 0, 1]);
+    }
 });
 
 test("a question keeps the runs it had when the suite breaks while asking it again", async () => {
