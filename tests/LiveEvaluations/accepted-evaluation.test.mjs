@@ -104,6 +104,8 @@ test("the lookup publishes the accepting run, and asks for a full evaluation on 
             cwd: root,
             env: {
                 PATH: process.env.PATH,
+                // git reads safe.directory from the home directory, which CI needs for a checkout another user owns.
+                HOME: process.env.HOME,
                 SystemRoot: process.env.SystemRoot,
                 ...configuration,
                 GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
