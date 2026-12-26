@@ -297,6 +297,7 @@ public sealed class SessionQualityGuidanceTests
     [InlineData("opens with the largest finding or saving those reads support, with its amount and period")]
     [InlineData("never opens by calling the assessment partial, and never reports as unknown a figure a read returned")]
     [InlineData("it never withholds the card for the rest")]
+    [InlineData("is named in the detail of a dimension that the other lines establish, which stays observed")]
     // Two users asked for an Azure pricing calculator estimate or its exact Excel export, which no API creates.
     [InlineData("No API creates, saves or exports an Azure pricing calculator estimate")]
     [InlineData("a requested workbook is described as calculator-style, never as the calculator's own export")]

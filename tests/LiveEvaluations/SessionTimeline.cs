@@ -45,6 +45,8 @@ public sealed record QueryTrace(
             var phase = text.StartsWith("Error: the query failed:", StringComparison.Ordinal)
                 || text.StartsWith("Error: the combine query failed:", StringComparison.Ordinal) ? "projection_failed"
                 : text.StartsWith("HTTP 400 ", StringComparison.Ordinal) && text.EndsWith("No request was sent.", StringComparison.Ordinal) ? "preflight"
+                // The call succeeded, but one of its urls failed: failedTools does not count it, so the record says it here.
+                : text.StartsWith("PARTIAL RESULT: ", StringComparison.Ordinal) && !EvaluationGate.ShowsAbsence(tool) ? "partial"
                 : text.Contains("too large to return. Repeat the request with query", StringComparison.Ordinal) ? "schema"
                 : text.Contains("\"cacheStatus\":\"cached\"", StringComparison.Ordinal) ? "cached" : null;
             traces[i] = new(sources.Length == 1 ? sources[0] : "mixed", first ? null : changed ? "reprojected" : "repeated", phase);

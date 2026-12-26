@@ -100,7 +100,14 @@ public sealed class ToolGuidanceTests
     [InlineData("ReportMaturityScore", null, "one dimension left open never withholds the card for the rest")]
     [InlineData("ReportMaturityScore", null, "never a shortcut past a read you can still make, such as a custom policy set's members")]
     [InlineData("ReportMaturityScore", null, "when they all fit one call of 50 url lines, each resource group")]
-    [InlineData("ReportMaturityScore", null, "when no subscription has a budget the dimension is unknown (partial), not 0")]
+    [InlineData("ReportMaturityScore", null, "Only when some scope is unread and no budget was found anywhere is the dimension unknown (partial), not 0")]
+    // One denied line in a multi-url read made whole Crawl dimensions unknown: a managed resource group's 401 hid the
+    // subscription's own budget and enabled alerts, a billing account the user cannot see hid the exports, and one
+    // deleted policy definition hid the others (session evaluation, December 2026).
+    [InlineData("ReportMaturityScore", null, "If the lines that succeeded still establish the dimension, score it observed with evidenceCoverage=complete and name the unread scope in its detail")]
+    [InlineData("ReportMaturityScore", null, "is listed in the detail as not checked and never makes the dimension unknown")]
+    [InlineData("ReportMaturityScore", null, "matters here only when no alert and no enabled notification was found")]
+    [InlineData("ReportMaturityScore", null, "returns 404 PolicyDefinitionNotFound or PolicySetDefinitionNotFound is resolved")]
     [InlineData("ReportMaturityScore", null, "A built-in initiative (policy set) is classified by its own displayName")]
     [InlineData("ReportMaturityScore", null, "A custom initiative cannot be classified by a generic set name")]
     [InlineData("ReportMaturityScore", null, "read that assigned set definition's properties.policyDefinitions member policyDefinitionIds")]
