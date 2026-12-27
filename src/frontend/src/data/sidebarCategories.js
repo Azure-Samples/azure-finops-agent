@@ -57,7 +57,7 @@ const aiPricingPrompts = [
   {
     label: "Which AI model is best value?",
     prompt:
-      "Which of the newest models in Foundry give the best quality for the price? Compare the newest OpenAI, Anthropic, Meta, Mistral, DeepSeek and xAI models on their latest published quality benchmark and current Azure token prices. Show one table: model, quality score, input price per 1M tokens, output price per 1M tokens. Give each score's source and date in a note, then name the best-value pick and the measure it is ranked by.",
+      "Which of the newest models in Foundry give the best quality for the price? Compare Foundry's newest OpenAI, Anthropic, Meta, Mistral, DeepSeek and xAI models on their latest published quality benchmark and current Azure token prices. Show one table: model, quality score, score date (or undated), input price per 1M tokens, output price per 1M tokens. Give each company's highest-scored model its own row even when Azure has no price for it yet. Name the sources in a note, then name the best-value pick and the measure it is ranked by.",
   },
   {
     label: "Who is spending what on AI?",
@@ -67,7 +67,7 @@ const aiPricingPrompts = [
   {
     label: "Can we cap AI spending?",
     prompt:
-      "How do I set AI budgets and spending limits per user, app and company? Cover Azure budgets and alerts, model deployment token quotas, API Management token limits and GitHub Copilot AI credit budgets. Show one table: control, scope, what happens when the limit is reached.",
+      "How do I set AI budgets and spending limits per user, app and company? Cover Azure budgets and alerts, model deployment token quotas, API Management token limits and GitHub Copilot AI credit budgets. Show one table: control, how to set it, scope, what happens when the limit is reached.",
   },
   {
     label: "Why don't costs match my invoice?",

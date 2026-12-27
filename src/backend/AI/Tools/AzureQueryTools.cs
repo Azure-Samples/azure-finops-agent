@@ -229,7 +229,7 @@ public sealed partial class AzureQueryTools(UserTokens tokens, bool gitHubConnec
         }
         catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            return $"Error: the calculation failed: {AnonymousType().Replace(exception.Message, "this object")}";
+            return $"Error: the calculation failed: {AnonymousType().Replace(exception.Message, "this object")}\nCorrect the expression and send it again.";
         }
     }
 

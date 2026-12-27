@@ -223,6 +223,8 @@ test("only documentation scenarios and the two observed price lookups carry the 
     const priceLookups = ["French: VM price comparison", "Thai: blob storage price"];
     assert.ok(known.every((scenario) => scenario.requiredTools.every((name) => name === "microsoft_docs_search") || scenario.group === "start-page" || priceLookups.includes(scenario.label)));
     assert.deepEqual(known.filter((scenario) => priceLookups.includes(scenario.label)).map((scenario) => scenario.label).sort(), [...priceLookups].sort());
+    for (const label of ["Why don't costs match my invoice?", "Agent 365, Foundry or API Center?"])
+        assert.equal(extended.find((scenario) => scenario.label === label).knownIssue, undefined, `${label} answers from its Learn pages`);
 });
 
 // ── Status and scoreboard ───────────────────────────────────────────────────

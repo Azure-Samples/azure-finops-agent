@@ -91,7 +91,11 @@ internal static partial class JsonQuery
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
         try
         {
-            var (lambda, parameter, absent) = ParseRepaired(shape, text, numeric);
+            LambdaExpression lambda;
+            ParameterExpression parameter;
+            List<string> absent;
+            try { (lambda, parameter, absent) = ParseRepaired(shape, text, numeric); }
+            catch (Exception error) when (Unbalanced(expression) is { } unbalanced) { throw new ArgumentException(unbalanced, error); }
             var instance = Materialize(root, shape);
             var budget = new Budget(cancellationToken);
             var body = new Hoist(parameter).Visit(new NullSafe().Visit(new Guard(budget).Visit(lambda.Body)))!;
@@ -350,6 +354,37 @@ internal static partial class JsonQuery
             $"Write {test} to keep those rows or !{test} to drop them, or remove the clause if it should not filter.";
     }
 
+    /// <summary>
+    /// The bracket or quote that keeps a query from parsing. <see cref="Projections"/> cannot rewrite an unclosed
+    /// <c>new { a = ... }</c>, so the parser otherwise blames its first name: "No property or field 'a' exists".
+    /// </summary>
+    internal static string? Unbalanced(string expression)
+    {
+        var open = new Stack<int>();
+        for (var at = 0; at < expression.Length; at++)
+        {
+            var character = expression[at];
+            if (character is '"' or '\'')
+            {
+                var end = ClosingQuote(expression, at);
+                if (end < 0) return $"the {character} at character {at + 1} is never closed: {Excerpt(expression, at)}";
+                at = end;
+            }
+            else if (character is '(' or '{' or '[') open.Push(at);
+            else if (character is ')' or '}' or ']')
+            {
+                if (!open.Any(each => Closer(expression[each]) == character)) return $"the {character} at character {at + 1} closes nothing: {Excerpt(expression, at)}";
+                var start = open.Pop();
+                var opener = expression[start];
+                if (character != Closer(opener))
+                    return $"the {opener} at character {start + 1} has no {Closer(opener)} before the {character} at character {at + 1}: {Excerpt(expression, start)}";
+            }
+        }
+        return open.TryPop(out var last) ? $"the {expression[last]} at character {last + 1} has no {Closer(expression[last])}: {Excerpt(expression, last)}" : null;
+
+        static char Closer(char opener) => opener switch { '(' => ')', '{' => '}', _ => ']' };
+    }
+
     // ! followed by a call chain ending in a method call (or a parenthesized test), then == false or != true.
     [System.Text.RegularExpressions.GeneratedRegex(@"(?<![\w.)\]!=<>])!\s*(?<test>\((?:[^()]|\([^()]*\))*\)|[A-Za-z_]\w*(?:\s*\??\.\s*\w+)*\s*\((?:[^()]|\([^()]*\))*\)(?:\s*\??\.\s*\w+\s*\((?:[^()]|\([^()]*\))*\))*)\s*(?:==\s*(?<literal>false)|!=\s*(?<literal>true))\b", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex CancelledNegationPattern();
@@ -405,6 +440,25 @@ internal static partial class JsonQuery
     [System.Text.RegularExpressions.GeneratedRegex(@"\.(?<m>\w+)\s*(?:\?\?\s*[-+]?\d|[*/%-]|<=?|>=?|[!=]=\s*[-+]?\d)|(?:[*/%-]|<=?|(?<![=-])>=?)\s*\w+(?:\.\w+)*\.(?<m>\w+)\b(?!\s*\()|(?:Sum|Average|Min|Max)\(\s*\w+\s*=>\s*\w+(?:\.\w+)*\.(?<m>\w+)\s*\)|Math\.\w+\(\s*\(?\s*\w+(?:\.\w+)*\.(?<m>\w+)", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex NumericMembers();
 
+    // Index just after a string or char literal starting at index, or index when there is none.
+    private static int Literal(string text, int index)
+    {
+        if (text[index] is not ('"' or '\'')) return index;
+        var end = ClosingQuote(text, index);
+        return end < 0 ? text.Length : end + 1;
+    }
+
+    // Where the quote opened at index is closed; -1 when it never is.
+    private static int ClosingQuote(string text, int index)
+    {
+        for (var at = index + 1; at < text.Length; at++)
+        {
+            if (text[at] == '\\') at++;
+            else if (text[at] == text[index]) return at;
+        }
+        return -1;
+    }
+
     /// <summary>
     /// Dynamic LINQ spells projections <c>new (expr as name)</c>; C#'s <c>new { name = expr }</c> is accepted too. A C# cast
     /// to a numeric type, <c>(double?)null</c> or <c>(int)(x.a ?? 0)</c>, becomes Dynamic LINQ's <c>double?(null)</c> form.
@@ -445,19 +499,6 @@ internal static partial class JsonQuery
         return output.ToString();
 
         static bool IsWord(char character) => char.IsAsciiLetterOrDigit(character) || character == '_';
-
-        // Index just after a string or char literal starting at index, or index when there is none.
-        static int Literal(string text, int index)
-        {
-            if (text[index] is not ('"' or '\'')) return index;
-            var quote = text[index];
-            for (var at = index + 1; at < text.Length; at++)
-            {
-                if (text[at] == '\\') at++;
-                else if (text[at] == quote) return at + 1;
-            }
-            return text.Length;
-        }
 
         static int Close(string text, int open)
         {
@@ -911,23 +952,41 @@ internal static partial class JsonQuery
                 : value;
     }
 
-    // An object result over the cap keeps its fields and trims its outermost lists from the end, largest first.
+    // An object result over the cap keeps its fields and shortens its outermost lists from the end. Every list keeps its
+    // first item when those fit together. The rest of the room is shared: a short list stays whole and every longer one
+    // keeps the first items that fit an equal share, so no list is emptied while another keeps everything. What the
+    // shares leave over goes to the next items that still fit.
     private static string? Shrink(JsonNode node, int maxCharacters)
     {
         var lists = new List<(string Path, JsonArray List, int Count)>();
         Outermost(node, "result");
-        var size = node.ToJsonString().Length;
-        for (var round = 0; size > maxCharacters && round < 64; round++)
+        var sizes = lists.Select(entry => entry.List.Select((item, index) => (item?.ToJsonString().Length ?? 4) + (index > 0 ? 1 : 0)).ToArray()).ToList();
+        var room = maxCharacters - (node.ToJsonString().Length - sizes.Sum(items => items.Sum()));
+        var firstFits = sizes.Sum(items => items.FirstOrDefault()) <= room;
+        var (share, over) = (0, maxCharacters + 1);
+        while (over - share > 1)
         {
-            var sized = lists.Where(entry => entry.List.Count > 0).Select(entry => (entry.List, Size: entry.List.ToJsonString().Length)).ToList();
-            if (sized.Count == 0) break;
-            var (list, listSize) = sized.MaxBy(entry => entry.Size);
-            var keep = (int)Math.Clamp((long)list.Count * (listSize - (size - maxCharacters)) / Math.Max(1, listSize) - 1, 0, list.Count - 1);
-            while (list.Count > keep) list.RemoveAt(list.Count - 1);
-            size = node.ToJsonString().Length;
+            var middle = (share + over) / 2;
+            if (sizes.Sum(items => Fitting(items, middle).Size) <= room) share = middle;
+            else over = middle;
         }
-        return size > maxCharacters ? null
+        var left = room - sizes.Sum(items => Fitting(items, share).Size);
+        for (var index = 0; index < lists.Count; index++)
+        {
+            var (_, list, count) = lists[index];
+            var keep = Fitting(sizes[index], share).Count;
+            while (keep < count && sizes[index][keep] <= left) left -= sizes[index][keep++];
+            if (keep < count) list.RemoveRange(keep, count - keep);
+        }
+        return node.ToJsonString().Length > maxCharacters ? null
             : string.Join(", ", lists.Where(entry => entry.List.Count < entry.Count).Select(entry => $"{entry.Path} shows {entry.List.Count} of {entry.Count} items"));
+
+        (int Count, int Size) Fitting(int[] items, int share)
+        {
+            var (count, size) = (0, 0);
+            while (count < items.Length && (size + items[count] <= share || (count == 0 && firstFits))) size += items[count++];
+            return (count, size);
+        }
 
         void Outermost(JsonNode? value, string path)
         {

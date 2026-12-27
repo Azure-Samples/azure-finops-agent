@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AzureFinOps.Dashboard.AI.Tools;
 using AzureFinOps.Dashboard.Infrastructure;
 
@@ -74,6 +75,89 @@ public sealed class JsonQueryTests
         Assert.Equal("""["b"]""", Run(cost, "properties.rows.Where(r => r.PreTaxCost > 2).Select(r => r.ResourceGroup)"));
         Assert.Equal("""["beta"]""", Run("alpha\nbeta\n", "lines.Where(x => x.StartsWith(\"b\"))"));
         Assert.Equal("2", Run("""[{"a":1},{"a":2}]""", "Max(x => x.a)"));
+    }
+
+    // The benchmark rule's crop: each model's own lines under its own name, an empty list where the page has none, and each
+    // family's first lines, which keep the score and date of a newer version that has no price row.
+    [Fact]
+    public void ALeaderboardCropKeepsEachModelsOwnLines()
+    {
+        const string board = "1 | Model A 5.6 | 87.2 | 2026-12-21\n2 | Model C 4.1 1214 | 64.6 | 2026-12-23\n4 | Model B 6.3 | 80.9 | 2026-12-11\n9 | Model B 5.4 | 61.0 | 2026-04-01\n";
+        Assert.Equal("""{"a":["1 | Model A 5.6 | 87.2 | 2026-12-21"],"b":["4 | Model B 6.3 | 80.9 | 2026-12-11"],"c":[],"newest_c":["2 | Model C 4.1 1214 | 64.6 | 2026-12-23"]}""",
+            Run(board, """
+                new { a = lines.Where(l => l.ToLower().Contains("model a 5.6")).Take(8),
+                      b = lines.Where(l => l.ToLower().Contains("model b 6.3")).Take(8),
+                      c = lines.Where(l => l.ToLower().Contains("model c 4.1 1017")).Take(8),
+                      newest_c = lines.Where(l => l.ToLower().Contains("model c")).Take(8) }
+                """));
+    }
+
+    // A leaderboard read asks for one list per model. Over the cap, whole lists used to be emptied while others stayed whole
+    // ("newest_muse shows 0 of 12 items" on a live board, 27 December 2026), so which model lost its score was chance.
+    [Fact]
+    public void AnOversizedResultKeepsTheFirstRowsOfEveryList()
+    {
+        var board = string.Concat(Enumerable.Range(1, 6).Select(brand => $"Brand {brand} newest | {brand}0\n"
+            + string.Concat(Enumerable.Range(1, 9).Select(row => $"name: Brand {brand} record {row}; {new string('x', brand * 100)}\n"))));
+        var query = "new { " + string.Join(", ", Enumerable.Range(1, 6).Select(brand => $"b{brand} = lines.Where(l => l.Contains(\"Brand {brand}\")).Take(15)")) + " }";
+        var (json, note) = JsonQuery.Evaluate(JsonQuery.Parse(board), query, 8 * 1024, CancellationToken.None);
+
+        Assert.InRange(json.Length, 7 * 1024, 8 * 1024);
+        var lists = JsonNode.Parse(json)!.AsObject();
+        for (var brand = 1; brand <= 6; brand++)
+            Assert.Equal($"Brand {brand} newest | {brand}0", lists[$"b{brand}"]![0]!.GetValue<string>());
+        // The shortest list fits its share whole and is not mentioned; the longest is cut and named.
+        Assert.Equal(10, lists["b1"]!.AsArray().Count);
+        Assert.DoesNotContain("result.b1 ", note);
+        Assert.Contains("result.b6 shows ", note);
+    }
+
+    // Lists of (count, length) strings at the 8 KB cap, and how many of each remain.
+    [Theory]
+    [InlineData(10, 1000, 1, 6000, 2, 1)] // One long row is kept beside two of ten shorter ones, not dropped for five of them.
+    [InlineData(1, 8190, 1, 8175, 0, 1)] // The remaining row fills the cap exactly: an emptied list leaves no comma.
+    [InlineData(1, 8190, 1, 8176, 0, 0)] // One character more and neither fits; the note says so instead of an error.
+    [InlineData(1, 8174, 1, 8174, 1, 0)] // Only one of two equal rows fits, so it is kept rather than neither.
+    public void AnOversizedResultKeepsWhatFits(int a, int aLength, int b, int bLength, int aKept, int bKept)
+    {
+        var body = JsonSerializer.Serialize(new { a = Enumerable.Repeat(new string('x', aLength), a), b = Enumerable.Repeat(new string('y', bLength), b) });
+        var (json, note) = JsonQuery.Evaluate(JsonQuery.Parse(body), "new { a, b }", 8 * 1024, CancellationToken.None);
+
+        Assert.InRange(json.Length, 1, 8 * 1024);
+        var lists = JsonNode.Parse(json)!.AsObject();
+        Assert.Equal((aKept, bKept), (lists["a"]!.AsArray().Count, lists["b"]!.AsArray().Count));
+        Assert.Contains(" shows ", note);
+    }
+
+    // Two local best-value answers lost a ")" in their last calculation (26 December 2026). The error blamed the first name
+    // ("No property or field 'a' exists ... read its members by key"), and one of them gave up on the figure.
+    [Theory]
+    [InlineData("new { a = Math.Round(1.0 / 4.0, 2), b = Math.Round(3.0 / 2.0, c = Math.Round(5.0 / 2.0, 2) }", "the ( at character 51 has no ) before the } at character 92: …(1.0 / 4.0, 2), b = Math.Round⟨here⟩(3.0 / 2.0, c = Math.Round(5.0…")]
+    [InlineData("new { a = 1, b = 2", "the { at character 5 has no }")]
+    [InlineData("new { a = (1.0 + 2.0)), b = 2 }", "the ) at character 22 closes nothing")]
+    [InlineData("new { a = \"(\", b = \"open }", "the \" at character 20 is never closed")]
+    public void AnUnbalancedQueryNamesItsBracket(string query, string expected)
+    {
+        var result = AzureQueryTools.Calculate(query, CancellationToken.None);
+        Assert.Contains(expected, result);
+        Assert.EndsWith("Correct the expression and send it again.", result);
+        Assert.Contains(expected, Assert.Throws<ArgumentException>(() => Run("""{"value":[{"a":1}]}""", query)).Message);
+    }
+
+    // Brackets and quotes inside text are not the query's own, so another mistake keeps its own message.
+    [Theory]
+    [InlineData("""new { a = ")", b = "it's (", c = nothing(1) }""")]
+    [InlineData("""new { a = "a \" (", c = nothing(1) }""")]
+    public void ABracketInsideTextIsNotUnbalanced(string query) => Assert.Null(JsonQuery.Unbalanced(query));
+
+    // Two local best-value answers said a maker's newer models had no Azure price although the query had kept only
+    // products named after its older brand. Testing the brand on both names also finds it under another product.
+    [Fact]
+    public void APriceQueryFindsABrandInTheProductOrTheMeterName()
+    {
+        const string prices = """{"Items":[{"productName":"Azure Llama Models","meterName":"4 Maverick Inp glbl Tokens"},{"productName":"FT Models","meterName":"Muse Glimmer Sample Gl 1M Tokens"},{"productName":"Azure Phi Models","meterName":"Phi 5 Inp glbl Tokens"}]}""";
+        Assert.Equal("""["4 Maverick Inp glbl Tokens","Muse Glimmer Sample Gl 1M Tokens"]""",
+            Run(prices, """Items.Where(x => (x.productName + " " + x.meterName).ToLower().Contains("llama") || (x.productName + " " + x.meterName).ToLower().Contains("muse")).Select(x => x.meterName)"""));
     }
 
     // 18 November 2026: an assessment read a TagKey grouping's r.CostCenter, which no row has, as null and reported the
