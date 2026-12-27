@@ -35,6 +35,9 @@ internal sealed partial class ModelStreamRetryChatClient(IChatClient inner, ILog
     private static readonly TimeSpan[] RateLimitWaits = [TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)];
     private static readonly TimeSpan LongestRateLimitWait = TimeSpan.FromSeconds(60);
 
+    // A refusal arrives as two events, and either can name the wait. One that names none reads on this long for the other.
+    private static readonly TimeSpan RefusalReadLimit = TimeSpan.FromSeconds(1);
+
     /// <summary>The wait before a rate-limited request is sent again: the longer of the one the service names and 10, then 30, seconds, at most a minute.</summary>
     internal static TimeSpan RateLimitDelay(string? message, int resent)
     {
@@ -104,12 +107,18 @@ internal sealed partial class ModelStreamRetryChatClient(IChatClient inner, ILog
             wait = TimeSpan.Zero;
             var committed = false;
             var retry = false;
-            await using var stream = base.GetStreamingResponseAsync(request, options, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            string? refusal = null;
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            await using var stream = base.GetStreamingResponseAsync(request, options, attempt.Token).GetAsyncEnumerator(attempt.Token);
             while (true)
             {
                 try
                 {
                     if (!await stream.MoveNextAsync()) break;
+                }
+                catch (Exception) when (refusal is not null && !cancellationToken.IsCancellationRequested)
+                {
+                    break;
                 }
                 catch (Exception exception) when (!resent && !committed && IsTransportFailure(exception, cancellationToken))
                 {
@@ -126,6 +135,12 @@ internal sealed partial class ModelStreamRetryChatClient(IChatClient inner, ILog
                     break;
                 }
                 var update = stream.Current;
+                if (refusal is not null)
+                {
+                    if (RateLimit(update) is not { } later || !NamedWait().IsMatch(later)) continue;
+                    refusal = later;
+                    break;
+                }
                 if (!resent && !committed && update.Contents.OfType<ErrorContent>().FirstOrDefault(IsRetryable) is { } error)
                 {
                     logger.LogWarning("Model stream failed with {ErrorCode} before any answer; sending the request once more", error.ErrorCode);
@@ -134,15 +149,20 @@ internal sealed partial class ModelStreamRetryChatClient(IChatClient inner, ILog
                 }
                 if (limited < RateLimitWaits.Length && !committed && RateLimit(update) is { } limit)
                 {
-                    wait = RateLimitDelay(limit, limited++);
-                    logger.LogWarning("The model's rate limit refused a request before any answer; sending it again in {Seconds} s", wait.TotalSeconds);
-                    retry = true;
-                    break;
+                    refusal = limit;
+                    if (NamedWait().IsMatch(limit)) break;
+                    attempt.CancelAfter(RefusalReadLimit);
+                    continue;
                 }
                 committed |= update.Contents.Any(content => content is TextContent { Text.Length: > 0 } or FunctionCallContent or WebSearchToolCallContent);
                 yield return update;
             }
-            if (!retry) yield break;
+            if (refusal is not null)
+            {
+                wait = RateLimitDelay(refusal, limited++);
+                logger.LogWarning("The model's rate limit refused a request before any answer; sending it again in {Seconds} s", wait.TotalSeconds);
+            }
+            else if (!retry) yield break;
         }
     }
 }

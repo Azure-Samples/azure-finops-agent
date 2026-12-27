@@ -112,6 +112,23 @@ public sealed class JsonQueryTests
         Assert.Contains("result.b6 shows ", note);
     }
 
+    // Lists of (count, length) strings at the 8 KB cap, and how many of each remain.
+    [Theory]
+    [InlineData(10, 1000, 1, 6000, 2, 1)] // One long row is kept beside two of ten shorter ones, not dropped for five of them.
+    [InlineData(1, 8190, 1, 8175, 0, 1)] // The remaining row fills the cap exactly: an emptied list leaves no comma.
+    [InlineData(1, 8190, 1, 8176, 0, 0)] // One character more and neither fits; the note says so instead of an error.
+    [InlineData(1, 8174, 1, 8174, 1, 0)] // Only one of two equal rows fits, so it is kept rather than neither.
+    public void AnOversizedResultKeepsWhatFits(int a, int aLength, int b, int bLength, int aKept, int bKept)
+    {
+        var body = JsonSerializer.Serialize(new { a = Enumerable.Repeat(new string('x', aLength), a), b = Enumerable.Repeat(new string('y', bLength), b) });
+        var (json, note) = JsonQuery.Evaluate(JsonQuery.Parse(body), "new { a, b }", 8 * 1024, CancellationToken.None);
+
+        Assert.InRange(json.Length, 1, 8 * 1024);
+        var lists = JsonNode.Parse(json)!.AsObject();
+        Assert.Equal((aKept, bKept), (lists["a"]!.AsArray().Count, lists["b"]!.AsArray().Count));
+        Assert.Contains(" shows ", note);
+    }
+
     // Two local best-value answers lost a ")" in their last calculation (26 December 2026). The error blamed the first name
     // ("No property or field 'a' exists ... read its members by key"), and one of them gave up on the figure.
     [Theory]

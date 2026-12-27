@@ -952,15 +952,17 @@ internal static partial class JsonQuery
                 : value;
     }
 
-    // An object result over the cap keeps its fields and shortens its outermost lists from the end. The room is shared: a
-    // short list stays whole and every longer one keeps the first items that fit an equal share, so no list is emptied
-    // while another keeps everything.
+    // An object result over the cap keeps its fields and shortens its outermost lists from the end. Every list keeps its
+    // first item when those fit together. The rest of the room is shared: a short list stays whole and every longer one
+    // keeps the first items that fit an equal share, so no list is emptied while another keeps everything. What the
+    // shares leave over goes to the next items that still fit.
     private static string? Shrink(JsonNode node, int maxCharacters)
     {
         var lists = new List<(string Path, JsonArray List, int Count)>();
         Outermost(node, "result");
-        var sizes = lists.Select(entry => entry.List.Select(item => (item?.ToJsonString().Length ?? 4) + 1).ToArray()).ToList();
+        var sizes = lists.Select(entry => entry.List.Select((item, index) => (item?.ToJsonString().Length ?? 4) + (index > 0 ? 1 : 0)).ToArray()).ToList();
         var room = maxCharacters - (node.ToJsonString().Length - sizes.Sum(items => items.Sum()));
+        var firstFits = sizes.Sum(items => items.FirstOrDefault()) <= room;
         var (share, over) = (0, maxCharacters + 1);
         while (over - share > 1)
         {
@@ -968,19 +970,21 @@ internal static partial class JsonQuery
             if (sizes.Sum(items => Fitting(items, middle).Size) <= room) share = middle;
             else over = middle;
         }
+        var left = room - sizes.Sum(items => Fitting(items, share).Size);
         for (var index = 0; index < lists.Count; index++)
         {
             var (_, list, count) = lists[index];
             var keep = Fitting(sizes[index], share).Count;
+            while (keep < count && sizes[index][keep] <= left) left -= sizes[index][keep++];
             if (keep < count) list.RemoveRange(keep, count - keep);
         }
         return node.ToJsonString().Length > maxCharacters ? null
             : string.Join(", ", lists.Where(entry => entry.List.Count < entry.Count).Select(entry => $"{entry.Path} shows {entry.List.Count} of {entry.Count} items"));
 
-        static (int Count, int Size) Fitting(int[] items, int share)
+        (int Count, int Size) Fitting(int[] items, int share)
         {
             var (count, size) = (0, 0);
-            while (count < items.Length && size + items[count] <= share) size += items[count++];
+            while (count < items.Length && (size + items[count] <= share || (count == 0 && firstFits))) size += items[count++];
             return (count, size);
         }
 

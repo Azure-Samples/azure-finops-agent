@@ -25,7 +25,9 @@ public sealed class ModelStreamRetryChatClientTests
     private static TaskCanceledException ReadTimeout() =>
         new("The operation was cancelled because it exceeded the configured timeout of 0:01:40.");
 
-    // Each attempt yields its updates in order and throws an exception placed among them.
+    // Each attempt yields its updates in order, throws an exception placed among them and stays open at a Silence.
+    private sealed record Silence;
+
     private sealed class ScriptedClient(params object[][] attempts) : IChatClient
     {
         public int Calls { get; private set; }
@@ -45,6 +47,7 @@ public sealed class ModelStreamRetryChatClientTests
                 {
                     await Task.Yield();
                     if (step is Exception failure) throw failure;
+                    if (step is Silence) await Task.Delay(Timeout.Infinite, cancellationToken);
                     yield return (ChatResponseUpdate)step;
                 }
             }
@@ -214,6 +217,35 @@ public sealed class ModelStreamRetryChatClientTests
         }));
 
         Assert.Equal([0], open);
+    }
+
+    // The service reports a refusal in two events, and the second can be the one that names the wait. A stream that stays
+    // open without naming one is given up after a second, so it cannot hold the answer.
+    [Fact]
+    public async Task ARefusalWithoutAWaitReadsOnForOne()
+    {
+        var waits = new List<double>();
+        var inner = new ScriptedClient(
+            [RateLimited(), Update(), RateLimited("Rate limit exceeded. Please retry after 24 seconds.")],
+            [RateLimited(), new Silence()],
+            [Update(new TextContent("Answer")), Done()]);
+
+        var (updates, completion) = await RunAsync(new ModelStreamRetryChatClient(inner, NullLogger.Instance, Record(waits)));
+
+        Assert.Equal([24, 30], waits);
+        Assert.DoesNotContain(updates, update => update.Contents.OfType<ErrorContent>().Any());
+        Assert.Null(completion.Failure);
+    }
+
+    [Fact]
+    public async Task AStopWhileReadingOnForAWaitIsNeverResent()
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        var inner = new ScriptedClient([RateLimited(), new Silence()], [Update(new TextContent("Answer")), Done()]);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => RunAsync(new ModelStreamRetryChatClient(inner, NullLogger.Instance), stop.Token));
+
+        Assert.Equal(1, inner.Calls);
     }
 
     private static Func<TimeSpan, CancellationToken, Task> Record(List<double> waits) => (wait, _) =>
@@ -425,18 +457,21 @@ public sealed class ModelStreamRetryChatClientTests
         Assert.Equal("The model service returned an error: The model deployment encountered an error processing your request.", completion.Failure);
     }
 
-    // The failed run's events, as the real client reads them: created, failed, error. Only the failed response names the wait.
-    [Fact]
-    public async Task ARateLimitReportedByTheRealClientsStreamIsWaitedOut()
+    // The failed run's events, as the real client reads them, in either order. Only the failed response names the wait.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARateLimitReportedByTheRealClientsStreamIsWaitedOut(bool errorFirst)
     {
-        var limited = Created + """
+        var failed = """
             event: response.failed
             data: {"type":"response.failed","sequence_number":1,"response":{"id":"resp_limited","object":"response","created_at":1794843755,"status":"failed","model":"test-model","output":[],"error":{"code":"rate_limit_exceeded","message":"Your requests have exceeded the rate limit. Please retry after 12 seconds."}}}
 
 
-            """ + FailedByTheService[..FailedByTheService.IndexOf("event: response.failed", StringComparison.Ordinal)].Replace("server_error", "rate_limit_exceeded", StringComparison.Ordinal);
+            """;
+        var error = FailedByTheService[..FailedByTheService.IndexOf("event: response.failed", StringComparison.Ordinal)].Replace("server_error", "rate_limit_exceeded", StringComparison.Ordinal);
 
-        var (requests, text, completion, waits) = await StreamThroughRealClientAsync(limited, Created + Answered);
+        var (requests, text, completion, waits) = await StreamThroughRealClientAsync(Created + (errorFirst ? error + failed : failed + error), Created + Answered);
 
         Assert.Equal(2, requests);
         Assert.Equal([12], waits);

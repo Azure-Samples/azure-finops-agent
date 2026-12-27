@@ -484,10 +484,10 @@ public sealed class SessionQualityGuidanceTests
         // Both were rebuilt by hand: 6 of 15 local answers left the newest DeepSeek release's score out, and two gave a
         // model another row's date (26 December 2026). Every score now sits in its model's own row with its date.
         Assert.Contains("one table in which each model is one row: name, score, the score's own date (undated when the source gives none), input and output price per 1M tokens", withSearch);
-        Assert.Contains("one row for that model with its score and date and \"no Global Standard price\"", withSearch);
+        Assert.Contains("one row for that model with its score, its date and the price the price list returned for it, or \"no Global Standard price\" when it returned none", withSearch);
         // The card asked for each company's newest scored model, which most boards cannot show: 35 local answers named two
         // different Meta models, by the page they had read. The highest-scored model can be read from any board.
-        Assert.Contains("for each requested family whose highest-scored model on that board has no matching Global Standard price", withSearch);
+        Assert.Contains("for each requested family whose highest-scored model on that board is not in the table yet", withSearch);
         Assert.Contains("Call a scored model without a price a maker's newest only when a read gives the release dates that show it", withSearch);
         // 20 of 27 local answers searched the whole web first, got articles, and searched again on the publisher's site.
         Assert.Contains("Limit that search with site: to the site of a benchmark publisher you know (search the whole web only when you know none)", withSearch);
@@ -495,6 +495,10 @@ public sealed class SessionQualityGuidanceTests
         Assert.DoesNotContain("instead of adding rows", withSearch);
         // A crop returns only what it names, so it must also name the models the price list lacks.
         Assert.Contains("top_<brand> = lines.Where(l => l.ToLower().Contains(\"<brand in lowercase>\")).Take(15)", withSearch);
+        // 35 of 38 local answers asked for the SKU name or unit beside every meter; the list passed 48 KB, was cut, and each
+        // of the 35 read the prices again, a round one was rejected for (27 December 2026).
+        Assert.Contains("grouped by productName with each meter's name, per-1M rate and effectiveStartDate and no other field", Prompt);
+        Assert.Contains("(input, cached input and output, without the batch meters)", Prompt);
         // Two local answers said Meta's newer models had no Azure price after a query that kept only products named Llama.
         Assert.Contains("one maker can sell several brands (Meta: Llama and Muse)", Prompt);
         Assert.Contains("a tested brand without a Global Standard row has no Global Standard price, which says nothing about other deployment types, and an untested one is unchecked, never unpriced", Prompt);
