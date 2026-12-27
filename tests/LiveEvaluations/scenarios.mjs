@@ -523,6 +523,9 @@ export function buildExtendedSuite(catalog = buildCatalog(), gate = buildSuite(c
             ...scenario,
             group: groupOf(scenario),
             lane: extendedLane(scenario),
+            // The public start-page cards are what a browser that never connected Azure sees, and an answer can fail there
+            // alone: on 27 December 2026 signed-out answers still searched the web while every signed-in one had stopped.
+            ...(scenario.origins.includes("pricing:public") ? { signedOut: true } : {}),
             ...(ASKED_BY[scenario.label] ? { askedBy: ASKED_BY[scenario.label] } : {}),
             ...(CATALOG_EXPECTATIONS[scenario.label]
                 ? { rubric: `${scenario.rubric} ${CATALOG_EXPECTATIONS[scenario.label]}` } : {}),

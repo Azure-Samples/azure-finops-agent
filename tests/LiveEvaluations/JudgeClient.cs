@@ -7,7 +7,9 @@ namespace LiveEvaluations;
 public sealed class JudgeClient(HttpClient http, TokenCredential credential, Uri endpoint, string model,
     Func<TimeSpan, CancellationToken, Task>? delay = null)
 {
-    public const int MaxAttempts = 4;
+    // Five waits (5, 10, 20, 40 and 60 s) outlast the model's one-minute rate-limit window; four attempts gave up after 35 s,
+    // and an answer nobody had judged then counted as rejected.
+    public const int MaxAttempts = 6;
     private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(60);
     private readonly Func<TimeSpan, CancellationToken, Task> _delay = delay ?? Task.Delay;
 

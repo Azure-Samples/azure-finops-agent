@@ -616,6 +616,9 @@ public sealed class EvaluationGateTests
         Assert.Equal(TimeSpan.FromSeconds(12), JudgeClient.Backoff(1, TimeSpan.FromSeconds(12)));
         Assert.Equal(TimeSpan.FromSeconds(60), JudgeClient.Backoff(1, TimeSpan.FromMinutes(5)));
         Assert.Equal(TimeSpan.FromSeconds(20), JudgeClient.Backoff(3, null));
+        // Without a hint the waits outlast a one-minute rate-limit window and leave half of the judge's five minutes.
+        var waited = Enumerable.Range(1, JudgeClient.MaxAttempts - 1).Sum(attempt => JudgeClient.Backoff(attempt, null).TotalSeconds);
+        Assert.InRange(waited, 90, 150);
     }
 
     [Fact]
