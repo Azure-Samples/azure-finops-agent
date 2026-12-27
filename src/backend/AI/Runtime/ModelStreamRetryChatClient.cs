@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
+using OpenAI.Responses;
 
 namespace AzureFinOps.Dashboard.AI.Runtime;
 
@@ -48,6 +49,21 @@ internal sealed partial class ModelStreamRetryChatClient(IChatClient inner, ILog
     [GeneratedRegex(@"(?:retry after|try again in)\s+(?<wait>\d+(?:\.\d+)?)\s*(?<unit>ms|milliseconds?|s\b|sec)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NamedWait();
 
+    /// <summary>
+    /// The message of the rate limit an update reports, or null when it reports none. The service sends a
+    /// <c>response.failed</c> event, which the adapter forwards without an <see cref="ErrorContent"/>, and an
+    /// <c>error</c> event; either can come first and either can name the wait.
+    /// </summary>
+    private static string? RateLimit(ChatResponseUpdate update)
+    {
+#pragma warning disable OPENAI001 // Experimental Responses stream types.
+        if (update.RawRepresentation is StreamingResponseFailedUpdate { Response.Error: { } failure }
+            && ModelRunCompletion.IsRateLimit(failure.Code.ToString(), failure.Message)) return failure.Message ?? "";
+#pragma warning restore OPENAI001
+        return update.Contents.OfType<ErrorContent>().FirstOrDefault(each => ModelRunCompletion.IsRateLimit(each.ErrorCode, each.Message)) is { } error
+            ? error.Message ?? "" : null;
+    }
+
     internal static bool IsPreviousResponseNotFound(Exception exception) =>
         exception is ClientResultException { Status: 400 or 404 } failure
         && failure.Message.Contains("previous_response_not_found", StringComparison.OrdinalIgnoreCase);
@@ -80,11 +96,14 @@ internal sealed partial class ModelStreamRetryChatClient(IChatClient inner, ILog
         var request = messages as IReadOnlyList<ChatMessage> ?? messages.ToList();
         var resent = false;
         var limited = 0;
+        var wait = TimeSpan.Zero;
         while (true)
         {
+            // Waited out here, once the failed stream and its connection are released.
+            if (wait > TimeSpan.Zero) await (delay ?? Task.Delay)(wait, cancellationToken);
+            wait = TimeSpan.Zero;
             var committed = false;
             var retry = false;
-            var wait = TimeSpan.Zero;
             await using var stream = base.GetStreamingResponseAsync(request, options, cancellationToken).GetAsyncEnumerator(cancellationToken);
             while (true)
             {
@@ -113,10 +132,9 @@ internal sealed partial class ModelStreamRetryChatClient(IChatClient inner, ILog
                     retry = resent = true;
                     break;
                 }
-                if (limited < RateLimitWaits.Length && !committed
-                    && update.Contents.OfType<ErrorContent>().FirstOrDefault(each => ModelRunCompletion.IsRateLimit(each.ErrorCode, each.Message)) is { } limit)
+                if (limited < RateLimitWaits.Length && !committed && RateLimit(update) is { } limit)
                 {
-                    wait = RateLimitDelay(limit.Message, limited++);
+                    wait = RateLimitDelay(limit, limited++);
                     logger.LogWarning("The model's rate limit refused a request before any answer; sending it again in {Seconds} s", wait.TotalSeconds);
                     retry = true;
                     break;
@@ -125,7 +143,6 @@ internal sealed partial class ModelStreamRetryChatClient(IChatClient inner, ILog
                 yield return update;
             }
             if (!retry) yield break;
-            if (wait > TimeSpan.Zero) await (delay ?? Task.Delay)(wait, cancellationToken);
         }
     }
 }

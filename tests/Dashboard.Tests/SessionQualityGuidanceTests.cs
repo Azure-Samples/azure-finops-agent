@@ -484,14 +484,20 @@ public sealed class SessionQualityGuidanceTests
         // Both were rebuilt by hand: 6 of 15 local answers left the newest DeepSeek release's score out, and two gave a
         // model another row's date (26 December 2026). Every score now sits in its model's own row with its date.
         Assert.Contains("one table in which each model is one row: name, score, the score's own date (undated when the source gives none), input and output price per 1M tokens", withSearch);
-        Assert.Contains("one row for that version with its score and date and \"no Azure price\"", withSearch);
+        Assert.Contains("one row for that model with its score and date and \"no Global Standard price\"", withSearch);
+        // The card asked for each company's newest scored model, which most boards cannot show: 35 local answers named two
+        // different Meta models, by the page they had read. The highest-scored model can be read from any board.
+        Assert.Contains("for each requested family whose highest-scored model on that board has no matching Global Standard price", withSearch);
+        Assert.Contains("Call a scored model without a price a maker's newest only when a read gives the release dates that show it", withSearch);
+        // 20 of 27 local answers searched the whole web first, got articles, and searched again on the publisher's site.
+        Assert.Contains("Limit that search with site: to the site of a benchmark publisher you know (search the whole web only when you know none)", withSearch);
         Assert.Contains("The text below the table repeats no row's date and lists no further models", withSearch);
         Assert.DoesNotContain("instead of adding rows", withSearch);
-        // A crop returns only what it names, so it must also name the newest versions the price list lacks.
-        Assert.Contains("newest_<family> = <the first 8 lines naming any of that maker's brands>", withSearch);
+        // A crop returns only what it names, so it must also name the models the price list lacks.
+        Assert.Contains("top_<brand> = lines.Where(l => l.ToLower().Contains(\"<brand in lowercase>\")).Take(15)", withSearch);
         // Two local answers said Meta's newer models had no Azure price after a query that kept only products named Llama.
         Assert.Contains("one maker can sell several brands (Meta: Llama and Muse)", Prompt);
-        Assert.Contains("a tested brand without a Global Standard row has no Azure price, and an untested one is unchecked, never unpriced", Prompt);
+        Assert.Contains("a tested brand without a Global Standard row has no Global Standard price, which says nothing about other deployment types, and an untested one is unchecked, never unpriced", Prompt);
         Assert.Contains("A Foundry model price, deployment-type, PTU, caching or cost-estimate question needs no web search", withSearch);
         Assert.Contains("never search the web or documentation to identify or name models, their availability or deployment types for a pricing question", Prompt);
         // A price answer once added "newer announced" models from release trackers that no returned evidence supported.
@@ -512,8 +518,9 @@ public sealed class SessionQualityGuidanceTests
         // changed, and the judge called the omitted condition material (quality report first run, 10 November 2026).
         Assert.Contains("any condition the price source states for a rate (such as prompts up to a token length, above which a higher rate applies)", withSearch);
         // Asked for the winner above that length too, most of 24 local answers named one without reading the other models'
-        // rates there, and one was rejected for it (26 December 2026).
-        Assert.Contains("the pick is stated for prompts within it, and no winner is named beyond it, because the other models' rates there were not compared", withSearch);
+        // rates there, and one was rejected for it (26 December 2026). Told only to name no winner there, one answer said
+        // its pick "is not a winner for longer prompts", which nothing had compared either (27 December 2026).
+        Assert.Contains("the pick is stated for prompts within it, and this note says of longer prompts only that they were not compared, never that the pick wins or loses there", withSearch);
         // The best-value eval scored 2 of 6 requested models from a web search's page view, which the user and the judge
         // never see, while the same leaderboard read as a page held scores for 5 of them and showed the sixth has none.
         Assert.Contains("Then read at most one results page it found, with QueryAzure GET and never through web search", withSearch);

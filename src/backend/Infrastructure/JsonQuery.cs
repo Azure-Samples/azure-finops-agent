@@ -366,9 +366,9 @@ internal static partial class JsonQuery
             var character = expression[at];
             if (character is '"' or '\'')
             {
-                // One more quote changes where the literal ends only when it was never closed.
-                if (Literal(expression + character, at) > expression.Length) return $"the {character} at character {at + 1} is never closed: {Excerpt(expression, at)}";
-                at = Literal(expression, at) - 1;
+                var end = ClosingQuote(expression, at);
+                if (end < 0) return $"the {character} at character {at + 1} is never closed: {Excerpt(expression, at)}";
+                at = end;
             }
             else if (character is '(' or '{' or '[') open.Push(at);
             else if (character is ')' or '}' or ']')
@@ -444,13 +444,19 @@ internal static partial class JsonQuery
     private static int Literal(string text, int index)
     {
         if (text[index] is not ('"' or '\'')) return index;
-        var quote = text[index];
+        var end = ClosingQuote(text, index);
+        return end < 0 ? text.Length : end + 1;
+    }
+
+    // Where the quote opened at index is closed; -1 when it never is.
+    private static int ClosingQuote(string text, int index)
+    {
         for (var at = index + 1; at < text.Length; at++)
         {
             if (text[at] == '\\') at++;
-            else if (text[at] == quote) return at + 1;
+            else if (text[at] == text[index]) return at;
         }
-        return text.Length;
+        return -1;
     }
 
     /// <summary>
@@ -946,23 +952,37 @@ internal static partial class JsonQuery
                 : value;
     }
 
-    // An object result over the cap keeps its fields and trims its outermost lists from the end, largest first.
+    // An object result over the cap keeps its fields and shortens its outermost lists from the end. The room is shared: a
+    // short list stays whole and every longer one keeps the first items that fit an equal share, so no list is emptied
+    // while another keeps everything.
     private static string? Shrink(JsonNode node, int maxCharacters)
     {
         var lists = new List<(string Path, JsonArray List, int Count)>();
         Outermost(node, "result");
-        var size = node.ToJsonString().Length;
-        for (var round = 0; size > maxCharacters && round < 64; round++)
+        var sizes = lists.Select(entry => entry.List.Select(item => (item?.ToJsonString().Length ?? 4) + 1).ToArray()).ToList();
+        var room = maxCharacters - (node.ToJsonString().Length - sizes.Sum(items => items.Sum()));
+        var (share, over) = (0, maxCharacters + 1);
+        while (over - share > 1)
         {
-            var sized = lists.Where(entry => entry.List.Count > 0).Select(entry => (entry.List, Size: entry.List.ToJsonString().Length)).ToList();
-            if (sized.Count == 0) break;
-            var (list, listSize) = sized.MaxBy(entry => entry.Size);
-            var keep = (int)Math.Clamp((long)list.Count * (listSize - (size - maxCharacters)) / Math.Max(1, listSize) - 1, 0, list.Count - 1);
-            while (list.Count > keep) list.RemoveAt(list.Count - 1);
-            size = node.ToJsonString().Length;
+            var middle = (share + over) / 2;
+            if (sizes.Sum(items => Fitting(items, middle).Size) <= room) share = middle;
+            else over = middle;
         }
-        return size > maxCharacters ? null
+        for (var index = 0; index < lists.Count; index++)
+        {
+            var (_, list, count) = lists[index];
+            var keep = Fitting(sizes[index], share).Count;
+            if (keep < count) list.RemoveRange(keep, count - keep);
+        }
+        return node.ToJsonString().Length > maxCharacters ? null
             : string.Join(", ", lists.Where(entry => entry.List.Count < entry.Count).Select(entry => $"{entry.Path} shows {entry.List.Count} of {entry.Count} items"));
+
+        static (int Count, int Size) Fitting(int[] items, int share)
+        {
+            var (count, size) = (0, 0);
+            while (count < items.Length && size + items[count] <= share) size += items[count++];
+            return (count, size);
+        }
 
         void Outermost(JsonNode? value, string path)
         {

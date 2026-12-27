@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AzureFinOps.Dashboard.AI.Tools;
 using AzureFinOps.Dashboard.Infrastructure;
 
@@ -89,6 +90,26 @@ public sealed class JsonQueryTests
                       c = lines.Where(l => l.ToLower().Contains("model c 4.1 1017")).Take(8),
                       newest_c = lines.Where(l => l.ToLower().Contains("model c")).Take(8) }
                 """));
+    }
+
+    // A leaderboard read asks for one list per model. Over the cap, whole lists used to be emptied while others stayed whole
+    // ("newest_muse shows 0 of 12 items" on a live board, 27 December 2026), so which model lost its score was chance.
+    [Fact]
+    public void AnOversizedResultKeepsTheFirstRowsOfEveryList()
+    {
+        var board = string.Concat(Enumerable.Range(1, 6).Select(brand => $"Brand {brand} newest | {brand}0\n"
+            + string.Concat(Enumerable.Range(1, 9).Select(row => $"name: Brand {brand} record {row}; {new string('x', brand * 100)}\n"))));
+        var query = "new { " + string.Join(", ", Enumerable.Range(1, 6).Select(brand => $"b{brand} = lines.Where(l => l.Contains(\"Brand {brand}\")).Take(15)")) + " }";
+        var (json, note) = JsonQuery.Evaluate(JsonQuery.Parse(board), query, 8 * 1024, CancellationToken.None);
+
+        Assert.InRange(json.Length, 7 * 1024, 8 * 1024);
+        var lists = JsonNode.Parse(json)!.AsObject();
+        for (var brand = 1; brand <= 6; brand++)
+            Assert.Equal($"Brand {brand} newest | {brand}0", lists[$"b{brand}"]![0]!.GetValue<string>());
+        // The shortest list fits its share whole and is not mentioned; the longest is cut and named.
+        Assert.Equal(10, lists["b1"]!.AsArray().Count);
+        Assert.DoesNotContain("result.b1 ", note);
+        Assert.Contains("result.b6 shows ", note);
     }
 
     // Two local best-value answers lost a ")" in their last calculation (26 December 2026). The error blamed the first name

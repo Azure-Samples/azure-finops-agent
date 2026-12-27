@@ -29,6 +29,7 @@ public sealed class ModelStreamRetryChatClientTests
     private sealed class ScriptedClient(params object[][] attempts) : IChatClient
     {
         public int Calls { get; private set; }
+        public int Open { get; private set; }
 
         public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
@@ -37,11 +38,19 @@ public sealed class ModelStreamRetryChatClientTests
             IEnumerable<ChatMessage> messages, ChatOptions? options = null, [EnumeratorCancellation] CancellationToken cancellationToken = default)
         {
             var steps = attempts[Calls++];
-            foreach (var step in steps)
+            Open++;
+            try
             {
-                await Task.Yield();
-                if (step is Exception failure) throw failure;
-                yield return (ChatResponseUpdate)step;
+                foreach (var step in steps)
+                {
+                    await Task.Yield();
+                    if (step is Exception failure) throw failure;
+                    yield return (ChatResponseUpdate)step;
+                }
+            }
+            finally
+            {
+                Open--;
             }
         }
 
@@ -190,6 +199,22 @@ public sealed class ModelStreamRetryChatClientTests
     [InlineData(null, 1, 30)]
     public void ARateLimitWaitFollowsTheServiceWithinBounds(string? message, int resent, double seconds) =>
         Assert.Equal(seconds, ModelStreamRetryChatClient.RateLimitDelay(message, resent).TotalSeconds);
+
+    // A refused stream holds its connection until it is disposed, so it is released before the wait, not after it.
+    [Fact]
+    public async Task ARefusedStreamIsReleasedBeforeTheWait()
+    {
+        var open = new List<int>();
+        var inner = new ScriptedClient([RateLimited()], [Update(new TextContent("Answer")), Done()]);
+
+        await RunAsync(new ModelStreamRetryChatClient(inner, NullLogger.Instance, (_, _) =>
+        {
+            open.Add(inner.Open);
+            return Task.CompletedTask;
+        }));
+
+        Assert.Equal([0], open);
+    }
 
     private static Func<TimeSpan, CancellationToken, Task> Record(List<double> waits) => (wait, _) =>
     {
@@ -349,8 +374,9 @@ public sealed class ModelStreamRetryChatClientTests
 
         """;
 
-    private static async Task<(int Requests, string Text, ModelRunCompletion Completion)> StreamThroughRealClientAsync(params string[] bodies)
+    private static async Task<(int Requests, string Text, ModelRunCompletion Completion, List<double> Waits)> StreamThroughRealClientAsync(params string[] bodies)
     {
+        var waits = new List<double>();
         var requests = 0;
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseTestServer();
@@ -369,8 +395,8 @@ public sealed class ModelStreamRetryChatClientTests
             Transport = new HttpClientPipelineTransport(app.GetTestClient()),
         }).GetResponsesClient().AsIChatClient("test-model");
 #pragma warning restore OPENAI001
-        var (updates, completion) = await RunAsync(new ModelStreamRetryChatClient(model, NullLogger.Instance, Record([])));
-        return (requests, string.Concat(updates.SelectMany(update => update.Contents.OfType<TextContent>()).Select(text => text.Text)), completion);
+        var (updates, completion) = await RunAsync(new ModelStreamRetryChatClient(model, NullLogger.Instance, Record(waits)));
+        return (requests, string.Concat(updates.SelectMany(update => update.Contents.OfType<TextContent>()).Select(text => text.Text)), completion, waits);
     }
 
     // The live gate's answer streamed whole and the service failed the response ten seconds later (16 November 2026):
@@ -378,7 +404,7 @@ public sealed class ModelStreamRetryChatClientTests
     [Fact]
     public async Task AServiceErrorAfterTheAnswerCompletedKeepsTheAnswer()
     {
-        var (requests, text, completion) = await StreamThroughRealClientAsync(Created + AnswerStarted + AnswerCompleted + FailedByTheService);
+        var (requests, text, completion, _) = await StreamThroughRealClientAsync(Created + AnswerStarted + AnswerCompleted + FailedByTheService);
 
         Assert.Equal(1, requests);
         Assert.Equal("Answer", text);
@@ -391,7 +417,7 @@ public sealed class ModelStreamRetryChatClientTests
     [Fact]
     public async Task AServiceErrorBeforeTheAnswerCompletedStillFailsTheTurn()
     {
-        var (requests, text, completion) = await StreamThroughRealClientAsync(Created + AnswerStarted + FailedByTheService);
+        var (requests, text, completion, _) = await StreamThroughRealClientAsync(Created + AnswerStarted + FailedByTheService);
 
         Assert.Equal(1, requests);
         Assert.Equal("Answer", text);
@@ -399,7 +425,7 @@ public sealed class ModelStreamRetryChatClientTests
         Assert.Equal("The model service returned an error: The model deployment encountered an error processing your request.", completion.Failure);
     }
 
-    // The failed run's events, as the real client reads them: created, failed, error.
+    // The failed run's events, as the real client reads them: created, failed, error. Only the failed response names the wait.
     [Fact]
     public async Task ARateLimitReportedByTheRealClientsStreamIsWaitedOut()
     {
@@ -410,9 +436,10 @@ public sealed class ModelStreamRetryChatClientTests
 
             """ + FailedByTheService[..FailedByTheService.IndexOf("event: response.failed", StringComparison.Ordinal)].Replace("server_error", "rate_limit_exceeded", StringComparison.Ordinal);
 
-        var (requests, text, completion) = await StreamThroughRealClientAsync(limited, Created + Answered);
+        var (requests, text, completion, waits) = await StreamThroughRealClientAsync(limited, Created + Answered);
 
         Assert.Equal(2, requests);
+        Assert.Equal([12], waits);
         Assert.Equal("Answer", text);
         Assert.Null(completion.Failure);
     }
