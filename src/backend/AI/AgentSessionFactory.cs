@@ -148,14 +148,17 @@ public sealed class AgentSessionFactory : IAsyncDisposable
         """;
 
     /// <summary>
-    /// The [PREFERENCES: …] line in front of the user's message while hosted web search is on. With that tool the
-    /// Responses API adds instructions of its own, which outrank this app's: the model's reasoning summaries say they ask
-    /// it to browse, and to write no links the user did not ask for. They give way to what the user's message asks, so
-    /// <see cref="WebSearchGuidance"/> alone left both to chance in documentation answers.
+    /// The [PREFERENCES: …] line the app writes on the user's behalf in front of their message while hosted web search is
+    /// on. With that tool the Responses API adds instructions of its own, which outrank this app's: the model's reasoning
+    /// summaries say they ask it to browse, and to write no links the user did not ask for. They give way only to what the
+    /// user asks, so the line speaks as the user ("I do not want you to…"): written as an instruction, the model often
+    /// took it for the developer's and searched anyway, above all without an Azure connection. Measure any new wording
+    /// signed out as well as signed in.
     /// </summary>
     internal const string WebSearchPreferences =
-        "[PREFERENCES: Write each web or documentation page the answer uses as a Markdown link to the page that was read; name an API as a source in plain text. " +
-        "Do not browse the web to answer, confirm or cite anything Microsoft Learn or QueryAzure can return; browse only for recent public information they cannot, such as published benchmarks or news.]";
+        "[PREFERENCES: When Microsoft Learn or QueryAzure can return what I ask, I do not want you to browse or search the web, not even to confirm or cite it. " +
+        "When I ask for recent public information they cannot return, such as published benchmarks or news, do search the web for it. " +
+        "Write each web or documentation page the answer uses as a Markdown link to the page you read; name an API as a source in plain text.]";
 
     internal static string? PreferencesFor(bool webSearch) => webSearch ? WebSearchPreferences : null;
 

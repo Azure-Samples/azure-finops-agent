@@ -715,6 +715,9 @@ public sealed class SessionQualityGuidanceTests
         // The Responses API's own web search instructions outrank the system prompt and yield only to the user's message.
         Assert.Equal(AgentSessionFactory.WebSearchPreferences, AgentSessionFactory.PreferencesFor(webSearch: true));
         Assert.Null(AgentSessionFactory.PreferencesFor(webSearch: false));
+        // So it speaks as the user: worded as an instruction, 14 of 60 signed-out documentation answers still searched.
+        Assert.Contains("can return what I ask, I do not want you to browse or search the web", AgentSessionFactory.WebSearchPreferences);
+        Assert.Contains("When I ask for recent public information they cannot return", AgentSessionFactory.WebSearchPreferences);
         // It is host text: never part of the question in the transcript, the conversation's title or a recap.
         var sent = $"[CONTEXT: Azure NOT connected.]\n{AgentSessionFactory.WebSearchPreferences}\n[TIME: 2026-12-27 10:00 UTC.]\nCan we cap AI spending?";
         Assert.Equal("Can we cap AI spending?", SessionEndpoints.VisibleUserText(sent));

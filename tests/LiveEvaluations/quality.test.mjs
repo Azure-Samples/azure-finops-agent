@@ -1032,6 +1032,10 @@ test("the core is the fifteen most important evals in four stages, and the plan 
     for (const label of ["Can we cap AI spending?", "FinOps assessment report"])
         assert.ok(core.some((scenario) => scenario.label === label), label);
     assert.equal(core.find((scenario) => scenario.label === "Signed-out cost question").signedOut, true);
+    // The public start-page cards run as the signed-out visitors who see them; no other card does.
+    for (const scenario of extended.filter((item) => item.origins[0].startsWith("pricing:")))
+        assert.equal(scenario.signedOut ?? false, scenario.origins[0] === "pricing:public", scenario.label);
+    assert.ok(core.filter((scenario) => scenario.signedOut).length >= 8);
     // Only the cost stage may query Cost Management, so the stages can run side by side.
     for (const scenario of core.filter((item) => item.lane === COST_MANAGEMENT_LANE)) assert.equal(scenario.group, "cost", scenario.label);
     const script = fileURLToPath(new URL("./quality.mjs", import.meta.url));
