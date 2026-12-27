@@ -67,7 +67,7 @@ const aiPricingPrompts = [
   {
     label: "Can we cap AI spending?",
     prompt:
-      "How do I set AI budgets and spending limits per user, app and company? Cover Azure budgets and alerts, model deployment token quotas, API Management token limits and GitHub Copilot AI credit budgets. Show one table: control, scope, what happens when the limit is reached.",
+      "How do I set AI budgets and spending limits per user, app and company? Cover Azure budgets and alerts, model deployment token quotas, API Management token limits and GitHub Copilot AI credit budgets. Show one table: control, how to set it, scope, what happens when the limit is reached.",
   },
   {
     label: "Why don't costs match my invoice?",

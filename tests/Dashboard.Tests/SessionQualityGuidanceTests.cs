@@ -1,6 +1,7 @@
 using AzureFinOps.Dashboard.AI;
 using AzureFinOps.Dashboard.AI.Tools;
 using AzureFinOps.Dashboard.Auth;
+using AzureFinOps.Dashboard.Endpoints;
 using AzureFinOps.Dashboard.Infrastructure;
 
 namespace Dashboard.Tests;
@@ -452,7 +453,8 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("so an answer built from them needs no web citation", withSearch);
         Assert.Contains("A page microsoft_docs_fetch returned is already open and citable, and complete unless it ends with a note that it was cut", withSearch);
         Assert.Contains("only when a read failed, was cut or lacks a fact the user asked for, send one microsoft_docs_search for exactly that fact", withSearch);
-        Assert.Contains("For such a question no web search, page open, site: search or verification call follows a Learn read", withSearch);
+        Assert.Contains("For such a question no web search, page open, site: search or verification call follows those reads", withSearch);
+        Assert.Contains("documentation pages QueryAzure returned (such as docs.github.com), are final evidence", withSearch);
         Assert.Contains("web_search is never a calculator or unit converter (no \"calculator:\" queries)", withSearch);
         Assert.Contains("A question about the current or last billing period uses timeframe BillingMonthToDate or TheLastBillingMonth", Prompt);
         Assert.Contains("unitOfMeasure is '1K' on older token meters and '1M' on newer ones, so return per-1M rates from that same query as retailPrice * (unitOfMeasure == \"1K\" ? 1000 : 1), never with one fixed factor", Prompt);
@@ -695,5 +697,35 @@ public sealed class SessionQualityGuidanceTests
         ];
         Assert.True(tools.Length > 10);
         Assert.All(texts, text => Assert.DoesNotMatch(@"api-version[= ]\d{4}-\d{2}-\d{2}", text));
+    }
+
+    // The spending-cap card searched for its sources afresh in every answer, and its table had no place for how a limit
+    // is set, so rejected answers left out the settings API Management requires (AI quality report, 26 December 2026).
+    [Theory]
+    [InlineData("https://learn.microsoft.com/azure/cost-management-billing/costs/tutorial-acm-create-budgets")]
+    [InlineData("https://learn.microsoft.com/azure/foundry/openai/how-to/quota")]
+    [InlineData("https://learn.microsoft.com/azure/foundry/control-plane/how-to-enforce-limits-models")]
+    [InlineData("https://docs.github.com/en/billing/how-tos/set-up-budgets")]
+    [InlineData("every setting its page calls required")]
+    public void SpendingLimitQuestionsReadTheirKnownPages(string rule) => Assert.Contains(rule, Prompt);
+
+    [Fact]
+    public void EachQuestionStatesTheSourcePreferenceOnlyWithWebSearch()
+    {
+        // The Responses API's own web search instructions outrank the system prompt and yield only to the user's message.
+        Assert.Equal(AgentSessionFactory.WebSearchPreferences, AgentSessionFactory.PreferencesFor(webSearch: true));
+        Assert.Null(AgentSessionFactory.PreferencesFor(webSearch: false));
+        // It is host text: never part of the question in the transcript, the conversation's title or a recap.
+        var sent = $"[CONTEXT: Azure NOT connected.]\n{AgentSessionFactory.WebSearchPreferences}\n[TIME: 2026-12-27 10:00 UTC.]\nCan we cap AI spending?";
+        Assert.Equal("Can we cap AI spending?", SessionEndpoints.VisibleUserText(sent));
+        Assert.Equal("Can we cap AI spending?", SessionEndpoints.CleanSummary(sent));
+    }
+
+    [Fact]
+    public void RoleAnswersSayWhereEachRoleIsAssigned()
+    {
+        // Fifteen of fifteen answers on Azure roles against Microsoft Entra roles gave the assignment scope of the first only.
+        Assert.Contains("say for every role and role system it names where it is assigned", Prompt);
+        Assert.Contains("name each other connected platform the reads list whose guide was not checked", Prompt);
     }
 }

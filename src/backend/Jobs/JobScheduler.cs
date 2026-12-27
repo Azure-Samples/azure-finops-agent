@@ -327,6 +327,7 @@ public sealed class JobScheduler : BackgroundService
         if (session.StartsFreshContext) ChatEndpoints.ClearSessionContext(session.SessionId);
         var context = ChatEndpoints.NewConnectionContext(session.SessionId, connectionContext);
         var prompt = (context is null ? "" : context + "\n") +
+            (_factory.AnswerPreferences is { } preferences ? preferences + "\n" : "") +
             $"[SCHEDULED JOB RUN — '{job.Name}' — run #{job.RunCount + 1}, cadence {cadence}, {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC. " +
             "This is an automated background run; no human is watching live. Produce a complete, CONCISE answer — lead with what changed since the last run if prior runs exist in this conversation. " +
             "Read fresh evidence for the entire declared scope. Prior runs are context, never proof nothing changed. " +

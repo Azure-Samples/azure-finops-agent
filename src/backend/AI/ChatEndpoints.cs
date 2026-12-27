@@ -520,6 +520,8 @@ public static class ChatEndpoints
                 // removes the tool round-trip and the table.
                 if (trivialTurn)
                     contextBits.Add(TrivialTurnDirective);
+                else if (agentFactory.AnswerPreferences is { } preferences)
+                    contextBits.Add(preferences);
                 // Every message carries the current date and time, unlike the connection block.
                 contextBits.Add(TimeContext(DateTimeOffset.UtcNow, utcOffsetMinutes, timeZone));
                 // The conversation is named from the question the user wrote, not the context blocks.

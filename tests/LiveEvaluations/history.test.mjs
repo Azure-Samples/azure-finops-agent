@@ -9,7 +9,7 @@ import {
 
 test("host connection context does not become the user intent", () => {
     const question = userQuestion(
-        "[CONTEXT: User IS connected to Azure. Available APIs: Azure ARM (QueryAzure). Proceed with tool calls directly.]\nWhere do I have H100 capacity?",
+        "[CONTEXT: User IS connected to Azure. Available APIs: Azure ARM (QueryAzure). Proceed with tool calls directly.]\n[PREFERENCES: Write each page as a Markdown link.]\n[TIME: 2026-12-27 10:00 UTC.]\nWhere do I have H100 capacity?",
     );
     assert.equal(question, "Where do I have H100 capacity?");
     assert.equal(classify(question), "gpu-feasibility");

@@ -115,6 +115,7 @@ export function userQuestion(content) {
             "",
         )
         .replace(/^\[Turn style:[\s\S]*?\]\s*/i, "")
+        .replace(/^\[PREFERENCES:[^\]]*\]\s*/i, "")
         .replace(/^\[TIME:[^\]]*\]\s*/i, "");
 }
 
