@@ -406,6 +406,13 @@ public sealed class ModelStreamRetryChatClientTests
 
         """;
 
+    private const string RefusedByTheService = """
+        event: response.failed
+        data: {"type":"response.failed","sequence_number":1,"response":{"id":"resp_limited","object":"response","created_at":1794843755,"status":"failed","model":"test-model","output":[],"error":{"code":"rate_limit_exceeded","message":"Your requests have exceeded the rate limit. Please retry after 12 seconds."}}}
+
+
+        """;
+
     private static async Task<(int Requests, string Text, ModelRunCompletion Completion, List<double> Waits)> StreamThroughRealClientAsync(params string[] bodies)
     {
         var waits = new List<double>();
@@ -463,19 +470,27 @@ public sealed class ModelStreamRetryChatClientTests
     [InlineData(true)]
     public async Task ARateLimitReportedByTheRealClientsStreamIsWaitedOut(bool errorFirst)
     {
-        var failed = """
-            event: response.failed
-            data: {"type":"response.failed","sequence_number":1,"response":{"id":"resp_limited","object":"response","created_at":1794843755,"status":"failed","model":"test-model","output":[],"error":{"code":"rate_limit_exceeded","message":"Your requests have exceeded the rate limit. Please retry after 12 seconds."}}}
-
-
-            """;
         var error = FailedByTheService[..FailedByTheService.IndexOf("event: response.failed", StringComparison.Ordinal)].Replace("server_error", "rate_limit_exceeded", StringComparison.Ordinal);
 
-        var (requests, text, completion, waits) = await StreamThroughRealClientAsync(Created + (errorFirst ? error + failed : failed + error), Created + Answered);
+        var (requests, text, completion, waits) = await StreamThroughRealClientAsync(Created + (errorFirst ? error + RefusedByTheService : RefusedByTheService + error), Created + Answered);
 
         Assert.Equal(2, requests);
         Assert.Equal([12], waits);
         Assert.Equal("Answer", text);
         Assert.Null(completion.Failure);
+    }
+
+    // The adapter forwards response.failed without an ErrorContent, so a limit no error event repeats still reads as busy.
+    [Fact]
+    public async Task ARateLimitOnlyTheFailedResponseReportsIsBusyOnceItsWaitsAreOver()
+    {
+        const string refused = Created + RefusedByTheService;
+
+        var (requests, text, completion, waits) = await StreamThroughRealClientAsync(refused, refused, refused);
+
+        Assert.Equal(3, requests);
+        Assert.Equal([12, 30], waits);
+        Assert.Empty(text);
+        Assert.Equal(ModelRunCompletion.BusyMessage, completion.Failure);
     }
 }

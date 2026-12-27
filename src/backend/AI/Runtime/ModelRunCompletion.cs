@@ -108,6 +108,11 @@ internal sealed class ModelRunCompletion
                 _answerCompleted = _calledFunction = false;
                 _trail.Clear();
                 break;
+            // The adapter forwards this event without an ErrorContent, so a limit no error event repeats is read here.
+            case StreamingResponseFailedUpdate { Response.Error: { } failure } when IsRateLimit(failure.Code.ToString(), failure.Message):
+                _error ??= failure.Message ?? "rate limit";
+                _rateLimited = true;
+                break;
             case StreamingResponseOutputItemAddedUpdate added:
                 _answerCompleted = false;
                 name += $"({ItemName(added.Item)})";
