@@ -95,6 +95,8 @@ public sealed class ToolGuidanceTests
     [InlineData("ReportMaturityScore", null, "never unknown because more could have been read")]
     [InlineData("ReportMaturityScore", null, "evidenceCoverage=complete|partial|none")]
     [InlineData("ReportMaturityScore", null, "Only evidenceCoverage=complete may have status=observed")]
+    [InlineData("ReportMaturityScore", "scores", "gpuCost")]
+    [InlineData("ReportMaturityScore", null, "only when the complete meter check found no GPU rows")]
     // Users with hundreds of resource groups got no Crawl card at all: the tool forbade submitting while any resource
     // group's budgets were unread, and one QueryAzure call takes 50 url lines (session evaluation, December 2026).
     [InlineData("ReportMaturityScore", null, "one dimension left open never withholds the card for the rest")]

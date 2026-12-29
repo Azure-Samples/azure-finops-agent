@@ -365,6 +365,29 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("""{"PreTaxCost":25,"ResourceId":"vm-a","PricingModel":"OnDemand","Currency":"EUR"}""", result);
     }
 
+    [Fact]
+    public void CreditPricingNeedsMatchingUsageEvidenceBeforeChartingCoverage()
+    {
+        Assert.Contains("PricingModel=Credit", Prompt);
+        Assert.Contains("no percentage or chart", Prompt);
+        Assert.Contains("upload amortized usage for the same scope and dates", Prompt);
+        Assert.Contains("Microsoft.Billing/billingProperty/default", AzureQueryTools.ToolDescription);
+        Assert.Contains("properties.billingAccountAgreementType", AzureQueryTools.ToolDescription);
+        Assert.Contains("MicrosoftOnlineServicesProgram", AzureQueryTools.ToolDescription);
+        Assert.Contains("never EA or MCA", AzureQueryTools.ToolDescription);
+        Assert.Contains("Microsoft.Consumption/usageDetails?metric=amortizedcost&$expand=properties/meterDetails", AzureQueryTools.ToolDescription);
+        const string details = """
+            HTTP 200 OK
+            {"value":[{"properties":{"chargeType":"Usage","meterDetails":{"meterName":"VM"},"pricingModel":"On Demand","cost":8,"billingCurrency":"EUR"}},
+                      {"properties":{"chargeType":"Purchase","cost":100,"billingCurrency":"EUR"}}],"complete":false}
+            """;
+        var result = AzureQueryTools.Crop(details,
+            """value.Where(r => r.properties.chargeType == "Usage").Select(r => new { r.properties.meterDetails.meterName, r.properties.pricingModel, r.properties.cost, r.properties.billingCurrency })""",
+            null, default);
+        Assert.Contains("""{"meterName":"VM","pricingModel":"On Demand","cost":8,"billingCurrency":"EUR"}""", result);
+        Assert.True(EvidenceInspector.Inspect(result).Partial);
+    }
+
     // The reservation question names no period. Reading last calendar month's cost left VMs that run today without a
     // confirmed billing model, and the AI quality report rejected the answer (26 December 2026).
     [Fact]

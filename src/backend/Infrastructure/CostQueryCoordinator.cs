@@ -183,9 +183,27 @@ internal sealed class CostQueryCoordinator(TimeProvider? timeProvider = null) : 
                 freshness,
                 retryAtUtc = retryAt == default ? (DateTimeOffset?)null : retryAt
             });
+            // A projection can filter out Credit rows before the model sees the billing classifications.
+            if (HasCreditPricing(body))
+                body["_finops"]!["pricingModelNote"] = "The source includes PricingModel=Credit. That does not identify covered or pay-as-you-go usage. For commitment coverage check the affected meters in matching cost details.";
             return preamble + body.ToJsonString();
         }
         catch (JsonException) { return null; }
+    }
+
+    private static bool HasCreditPricing(JsonObject body)
+    {
+        if (body["properties"] is not JsonObject table || table["columns"] is not JsonArray columns
+            || table["rows"] is not JsonArray rows) return false;
+        for (var index = 0; index < columns.Count; index++)
+        {
+            if (columns[index] is not JsonObject column || !Matches(column["name"], "PricingModel")) continue;
+            return rows.Any(row => row is JsonArray cells && cells.Count > index && Matches(cells[index], "Credit"));
+        }
+        return false;
+
+        static bool Matches(JsonNode? node, string expected) =>
+            node is JsonValue value && value.TryGetValue<string>(out var text) && text.Equals(expected, StringComparison.OrdinalIgnoreCase);
     }
 
     public void Dispose()

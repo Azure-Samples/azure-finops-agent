@@ -10,6 +10,31 @@ public sealed class CostQueryCoordinatorTests
 {
     private const string Result = "HTTP 200 OK\n{\"properties\":{\"rows\":[[42.73,\"USD\"]]}}";
 
+    [Theory]
+    [InlineData("""[[25,"Credit","VM"]]""", true)]
+    [InlineData("""[[45,"OnDemand","VM"],[12,"Credit","VM"]]""", true)]
+    [InlineData("""[[8,"Reservation","VM"],[9,"SavingsPlan","VM"],[2,"OnDemand","Credit"]]""", false)]
+    [InlineData("[]", false)]
+    public async Task CreditPricingSurvivesAProjectionWithoutChangingSourceCoverage(string rows, bool credit)
+    {
+        using var coordinator = new CostQueryCoordinator();
+        var response = $$$"""
+            HTTP 200 OK
+            {"properties":{"columns":[{"name":"PreTaxCost"},{"name":"PricingModel"},{"name":"Meter"}],"rows":{{{rows}}}}}
+            """;
+        var calls = 0;
+        Task<string> Send(CancellationToken _) { calls++; return Task.FromResult(response); }
+        foreach (var expected in new[] { "queried", "cached" })
+        {
+            var read = await coordinator.ExecuteAsync("tenant", "cost", Send, default);
+            var result = AzureQueryTools.Crop(read, "properties.rows.Count()", null, default);
+            Assert.Contains($"\"cacheStatus\":\"{expected}\"", result);
+            Assert.Equal(credit, result.Contains("PricingModel=Credit", StringComparison.Ordinal));
+            Assert.False(EvidenceInspector.Inspect(result).Partial);
+        }
+        Assert.Equal(1, calls);
+    }
+
     [Fact]
     public async Task SameTenantSerializesWithoutBlockingAnotherTenant()
     {

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AzureFinOps.Dashboard.AI.Tools;
 
 namespace Dashboard.Tests;
@@ -126,5 +127,58 @@ public sealed class ThinToolBoundaryTests
         var budgets = normalized.RootElement.EnumerateArray().Single(item => item.GetProperty("id").GetString() == "budgets");
         Assert.Equal(JsonValueKind.Null, budgets.GetProperty("score").ValueKind);
         Assert.Equal(3, normalized.RootElement[0].GetProperty("score").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"USD":12,"EUR":null}""")]
+    [InlineData("""{"USD":"unknown"}""")]
+    [InlineData("""{"":0}""")]
+    public void AiSpendWithoutAGpuFindingDoesNotScoreOrLoseTheOtherRunDimensions(string? gpu)
+    {
+        string[] ids = ["execreporting", "chargeback", "uniteconomics", "anomaly", "allocation", "aicost"];
+        var scores = JsonSerializer.SerializeToNode(ids.Select(id =>
+            new { id, label = id, score = 3, status = "observed", evidenceCoverage = "complete", detail = "Checked" }))!.AsArray();
+        scores[^1]!["detail"] = "Foundry EUR 80, PAYG only";
+        if (gpu is not null) scores[^1]!["gpuCost"] = JsonNode.Parse(gpu);
+
+        using var normalized = JsonDocument.Parse(ScoreTools.NormalizeScores(scores.ToJsonString(), ids)!);
+        var card = normalized.RootElement.EnumerateArray().ToArray();
+        Assert.Equal(ids, card.Select(row => row.GetProperty("id").GetString()));
+        Assert.All(card[..^1], row => Assert.Equal(3, row.GetProperty("score").GetInt32()));
+        Assert.Equal("unknown", card[^1].GetProperty("status").GetString());
+        Assert.Equal("partial", card[^1].GetProperty("evidenceCoverage").GetString());
+        Assert.Equal(JsonValueKind.Null, card[^1].GetProperty("score").ValueKind);
+        Assert.Contains("Foundry EUR 80", card[^1].GetProperty("detail").GetString());
+        Assert.Contains("GPU: unknown", card[^1].GetProperty("detail").GetString());
+    }
+
+    [Theory]
+    [InlineData("""{"EUR":12.45,"USD":0}""", "GPU: EUR 12.45, USD 0")]
+    [InlineData("\"noCharges\"", "GPU: no charges returned")]
+    public void GpuAmountsAndAnEmptyBillingResultStayDistinctOnTheCard(string gpu, string finding)
+    {
+        var scores = $$$"""
+            [{"id":"aicost","label":"AI / GPU","score":2,"status":"observed","evidenceCoverage":"complete","detail":"Foundry EUR 80","gpuCost":{{{gpu}}}}]
+            """;
+        using var normalized = JsonDocument.Parse(ScoreTools.NormalizeScores(scores, ["aicost"])!);
+        var ai = normalized.RootElement[0];
+        Assert.Equal(2, ai.GetProperty("score").GetInt32());
+        Assert.Contains(finding, ai.GetProperty("detail").GetString());
+    }
+
+    [Theory]
+    [InlineData("null", "complete", "unknown")]
+    [InlineData("\"noCharges\"", "partial", "unknown")]
+    [InlineData("\"noCharges\"", "complete", "notApplicable")]
+    public void AnAbsentWorkloadRequiresACompleteGpuCheck(string gpu, string coverage, string expected)
+    {
+        var scores = $$$"""
+            [{"id":"aicost","label":"AI / GPU","score":null,"status":"notApplicable","evidenceCoverage":"{{{coverage}}}","detail":"No AI accounts","gpuCost":{{{gpu}}}}]
+            """;
+        using var normalized = JsonDocument.Parse(ScoreTools.NormalizeScores(scores)!);
+        Assert.Equal(expected, normalized.RootElement[0].GetProperty("status").GetString());
     }
 }
