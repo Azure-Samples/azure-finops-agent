@@ -68,7 +68,7 @@ RUN — Scale & Accountability (id slug — label — what to check):
   3. uniteconomics — 'Unit economics' — feasibility of cost-per-unit metrics (cost/customer, cost/transaction) from tags + meters; presence of business dimensions on resources.
   4. anomaly — 'Anomaly detection' — cost anomaly alerts at subscription/resource scope: count + routing/recipients. Score 0 if none.
   5. allocation — 'Cost allocation & MG governance' — management-group hierarchy depth, policy at MG scope, subscription-to-team mapping, Cost Mgmt cost-allocation rules.
-  6. aicost — 'AI / GPU & emerging cost' — Azure OpenAI/Foundry spend and PTU vs PAYG mix in detail. Check GPU spend in parallel: filter AmortizedCost usage to MeterCategory Virtual Machines, group by Meter and PricingModel across the same period and scopes (VMs, scale sets and AKS nodes). Identify GPU meters by VM family (NC, ND, NG, NV); today's inventory cannot establish past spend. Flag uncommitted GPU/AI spend only where pricing confirms it. Supply gpuCost as the GPU sums by currency from query (e.g. {""EUR"":12.50}), or ""noCharges"" only when the complete meter check found no GPU rows, not when charges net to zero. The card appends this finding to detail. If a scope, page or meter classification is missing use gpuCost=null, status=unknown, score=null and name the gap. Only confirmed absence of both workloads is notApplicable. Carbon optional.
+  6. aicost — 'AI / GPU & emerging cost' — Azure OpenAI/Foundry spend and PTU vs PAYG mix in detail. Check GPU spend in parallel: filter AmortizedCost usage to MeterCategory Virtual Machines, group by Meter and PricingModel across the same period and scopes (VMs, scale sets and AKS nodes). Identify GPU meters by VM family (NC, ND, NG, NV); today's inventory cannot establish past spend. Flag uncommitted GPU/AI spend only where pricing confirms it. Supply gpuCost as the GPU sums by currency from query (e.g. {""EUR"":12.50}), or ""noCharges"" only when the complete meter check found no GPU rows, not when charges net to zero. Use gpuCost=null if the GPU check lacks a scope, page or meter classification. Keep a complete GPU finding even if the AI check failed; the card appends it to detail. If either check is incomplete use status=unknown, score=null and name the gap. Only confirmed absence of both workloads is notApplicable. Carbon optional.
 
 PLAYBOOK — budgets (subscription coverage), alerts (actual and forecast thresholds), anomaly (anomaly alerts), egress (bandwidth share of total cost), reservations (utilization), tagging (cost grouped by application or team).
 
@@ -119,9 +119,9 @@ Return every dimension exactly once: id=slug, label=exact name above, status=obs
                     || item.TryGetProperty("score", out var unscored) && unscored.ValueKind != JsonValueKind.Null) return null;
                 if (id == "aicost")
                 {
-                    // Keep the other five scores even if the model checked only Foundry.
-                    var gpu = evidenceCoverage == "complete" ? GpuFinding(item, status == "notApplicable") : null;
-                    if (gpu is null)
+                    // A complete GPU read can accompany a failed AI read in a partial dimension.
+                    var gpu = evidenceCoverage == "none" ? null : GpuFinding(item, status == "notApplicable");
+                    if (gpu is null || evidenceCoverage != "complete")
                     {
                         score = null;
                         status = "unknown";

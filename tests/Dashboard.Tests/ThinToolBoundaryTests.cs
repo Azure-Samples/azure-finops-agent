@@ -170,6 +170,22 @@ public sealed class ThinToolBoundaryTests
     }
 
     [Theory]
+    [InlineData("""{"EUR":12.45}""", "EUR 12.45")]
+    [InlineData("\"noCharges\"", "no charges returned")]
+    public void AnUnreadAiCheckKeepsTheGpuFindingWithoutScoringTheDimension(string gpu, string finding)
+    {
+        var scores = $$$"""
+            [{"id":"aicost","label":"AI / GPU","score":null,"status":"unknown","evidenceCoverage":"partial","detail":"Foundry billing unavailable","gpuCost":{{{gpu}}}}]
+            """;
+        using var normalized = JsonDocument.Parse(ScoreTools.NormalizeScores(scores, ["aicost"])!);
+        var ai = normalized.RootElement[0];
+        Assert.Equal("unknown", ai.GetProperty("status").GetString());
+        Assert.Equal("partial", ai.GetProperty("evidenceCoverage").GetString());
+        Assert.Equal(JsonValueKind.Null, ai.GetProperty("score").ValueKind);
+        Assert.Equal($"Foundry billing unavailable; GPU: {finding}", ai.GetProperty("detail").GetString());
+    }
+
+    [Theory]
     [InlineData("null", "complete", "unknown")]
     [InlineData("\"noCharges\"", "partial", "unknown")]
     [InlineData("\"noCharges\"", "complete", "notApplicable")]
