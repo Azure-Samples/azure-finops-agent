@@ -247,6 +247,9 @@ public sealed class SessionQualityGuidanceTests
     [InlineData("Microsoft.Advisor/recommendations?$filter=Category eq 'Cost' and RecommendationStatus eq 'New'")]
     [InlineData("also lists recommendations already Completed, Postponed or Dismissed (properties.recommendationStatus), which are not open savings")]
     [InlineData("keep only rows whose tostring(properties.recommendationStatus) is New")]
+    [InlineData("Name the scopes checked and the filter (Cost, status New), and list unread scopes separately")]
+    [InlineData("keep each estimate with its subscription and target (properties.resourceMetadata.resourceId or properties.impactedValue)")]
+    [InlineData("never add overlapping recommendations or turn annual savings for each item into a total")]
     // The Copilot usage report supports only report version v2, whose periods are D7, D28, D90, D180 and ALL (Learn,
     // copilotReportRoot: getMicrosoft365CopilotUsageUserDetail); the prompt's D30 example was invalid.
     [InlineData("getMicrosoft365CopilotUsageUserDetail(period='D28')")]
@@ -363,6 +366,29 @@ public sealed class SessionQualityGuidanceTests
         Assert.Contains("\"PricingModel\":\"Reservation\"", result);
         Assert.Contains("\"PricingModel\":\"Spot\"", result);
         Assert.Contains("""{"PreTaxCost":25,"ResourceId":"vm-a","PricingModel":"OnDemand","Currency":"EUR"}""", result);
+    }
+
+    [Fact]
+    public void CreditPricingNeedsMatchingUsageEvidenceBeforeChartingCoverage()
+    {
+        Assert.Contains("PricingModel=Credit", Prompt);
+        Assert.Contains("no percentage or chart", Prompt);
+        Assert.Contains("upload amortized usage for the same scope and dates", Prompt);
+        Assert.Contains("Microsoft.Billing/billingProperty/default", AzureQueryTools.ToolDescription);
+        Assert.Contains("properties.billingAccountAgreementType", AzureQueryTools.ToolDescription);
+        Assert.Contains("MicrosoftOnlineServicesProgram", AzureQueryTools.ToolDescription);
+        Assert.Contains("never EA or MCA", AzureQueryTools.ToolDescription);
+        Assert.Contains("Microsoft.Consumption/usageDetails?metric=amortizedcost&$expand=properties/meterDetails", AzureQueryTools.ToolDescription);
+        const string details = """
+            HTTP 200 OK
+            {"value":[{"properties":{"chargeType":"Usage","meterDetails":{"meterName":"VM"},"pricingModel":"On Demand","cost":8,"billingCurrency":"EUR"}},
+                      {"properties":{"chargeType":"Purchase","cost":100,"billingCurrency":"EUR"}}],"complete":false}
+            """;
+        var result = AzureQueryTools.Crop(details,
+            """value.Where(r => r.properties.chargeType == "Usage").Select(r => new { r.properties.meterDetails.meterName, r.properties.pricingModel, r.properties.cost, r.properties.billingCurrency })""",
+            null, default);
+        Assert.Contains("""{"meterName":"VM","pricingModel":"On Demand","cost":8,"billingCurrency":"EUR"}""", result);
+        Assert.True(EvidenceInspector.Inspect(result).Partial);
     }
 
     // The reservation question names no period. Reading last calendar month's cost left VMs that run today without a

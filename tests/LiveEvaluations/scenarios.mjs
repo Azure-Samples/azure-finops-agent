@@ -53,6 +53,10 @@ const COST_PATTERN = /cost|spend|budget|forecast|invoice|billing|price ?sheet|an
 // although Microsoft bills Claude models in Foundry at Anthropic's own rates, and picked a winner by no stated measure;
 // and a re-priced VM that ran about an eighth of the month was promised a full month's saving.
 export const CATALOG_EXPECTATIONS = Object.freeze({
+    "Score Run maturity":
+        "Case expectation: one Run card contains all six dimensions. The AI/GPU finding includes both AI costs and GPU compute charges or the absence of GPU charges from a complete scoped meter read. Current inventory alone cannot establish period spend. An unavailable check is named and unscored, without losing the other dimensions.",
+    "Savings plan coverage":
+        "Case expectation: the pie and percentage use covered and on-demand shares of proven eligible compute spend for one period and currency. Credit is not a pricing split. Where it prevents classification, check applicable matching details if available; if still unresolved, identify the missing evidence and request a matching usage export rather than giving a percentage or pie. A zero denominator has no percentage.",
     "How do I find all our AI agents?":
         "Case expectation: no cell in the column for what each step needs is only a general phrase such as 'eligible plan', 'existing licenses' or 'appropriate permissions'; each names the license, preview opt-in or admin role that the sources give, separates undocumented prerequisites from unavailable sources and names those it could not check. Each step's tool links the Microsoft Learn page the agent read for that step. Give concrete connector setup and how to find and assign a missing owner, not just a reminder to check owners.",
     "Which AI model is best value?":

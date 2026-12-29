@@ -68,14 +68,14 @@ RUN — Scale & Accountability (id slug — label — what to check):
   3. uniteconomics — 'Unit economics' — feasibility of cost-per-unit metrics (cost/customer, cost/transaction) from tags + meters; presence of business dimensions on resources.
   4. anomaly — 'Anomaly detection' — cost anomaly alerts at subscription/resource scope: count + routing/recipients. Score 0 if none.
   5. allocation — 'Cost allocation & MG governance' — management-group hierarchy depth, policy at MG scope, subscription-to-team mapping, Cost Mgmt cost-allocation rules.
-  6. aicost — 'AI / GPU & emerging cost' — Azure OpenAI/Foundry spend, GPU VM/AKS spend, PTU vs PAYG mix; flag uncommitted GPU/AI spend. Carbon optional.
+  6. aicost — 'AI / GPU & emerging cost' — Azure OpenAI/Foundry spend and PTU vs PAYG mix in detail. Check GPU spend in parallel: filter AmortizedCost usage to MeterCategory Virtual Machines, group by Meter and PricingModel across the same period and scopes (VMs, scale sets and AKS nodes). Identify GPU meters by VM family (NC, ND, NG, NV); today's inventory cannot establish past spend. Flag uncommitted GPU/AI spend only where pricing confirms it. Supply gpuCost as the GPU sums by currency from query (e.g. {""EUR"":12.50}), or ""noCharges"" only when the complete meter check found no GPU rows, not when charges net to zero. Use gpuCost=null if the GPU check lacks a scope, page or meter classification. Keep a complete GPU finding even if the AI check failed; the card appends it to detail. If either check is incomplete use status=unknown, score=null and name the gap. Only confirmed absence of both workloads is notApplicable. Carbon optional.
 
 PLAYBOOK — budgets (subscription coverage), alerts (actual and forecast thresholds), anomaly (anomaly alerts), egress (bandwidth share of total cost), reservations (utilization), tagging (cost grouped by application or team).
 
 Return every dimension exactly once: id=slug, label=exact name above, status=observed|unknown|notApplicable, evidenceCoverage=complete|partial|none, score=0-5 for observed or null otherwise, detail=at most 20 words of decisive evidence (counts, %, amounts) or the specific reason evidence is unavailable.")]
     private string ReportMaturityScore(
         [Description("Level: 'crawl', 'walk', 'run', or 'playbook'")] string level,
-        [Description(@"Native JSON array (not an escaped string) of all requested level dimensions with concise filtered evidence (each detail at most 20 words), not raw resource lists. Example: [{""id"":""tagging"",""label"":""Tagging"",""status"":""observed"",""evidenceCoverage"":""complete"",""score"":3,""detail"":""45% of resources tagged""}]. Partial/no evidence uses status=unknown, score=null and a reason; never score a partial check as observed.")] JsonElement? scores = null)
+        [Description(@"Native JSON array (not an escaped string) of all requested level dimensions with concise filtered evidence (each detail at most 20 words), not raw resource lists. Example: [{""id"":""tagging"",""label"":""Tagging"",""status"":""observed"",""evidenceCoverage"":""complete"",""score"":3,""detail"":""45% of resources tagged""}]. For aicost also include gpuCost (amount per ISO currency, ""noCharges"" or null). Partial/no evidence uses status=unknown, score=null and a reason; never score a partial check as observed.")] JsonElement? scores = null)
     {
         if (!Dimensions.TryGetValue(level, out var required)) return "Error: invalid maturity level.";
         var normalized = NormalizeScores(ModelJson.Text(scores), required);
@@ -117,12 +117,39 @@ Return every dimension exactly once: id=slug, label=exact name above, status=obs
                 }
                 else if (status is not ("unknown" or "notApplicable") || status == "unknown" && evidenceCoverage == "complete"
                     || item.TryGetProperty("score", out var unscored) && unscored.ValueKind != JsonValueKind.Null) return null;
+                if (id == "aicost")
+                {
+                    // A complete GPU read can accompany a failed AI read in a partial dimension.
+                    var gpu = evidenceCoverage == "none" ? null : GpuFinding(item, status == "notApplicable");
+                    if (gpu is null || evidenceCoverage != "complete")
+                    {
+                        score = null;
+                        status = "unknown";
+                        if (evidenceCoverage == "complete") evidenceCoverage = "partial";
+                    }
+                    detail += $"; GPU: {gpu ?? "unknown"}";
+                }
                 normalized.Add(new { id, label, score, detail, status, evidenceCoverage });
             }
             if (required is not null && !identifiers.SetEquals(required)) return null;
             return JsonSerializer.Serialize(normalized);
         }
         catch (Exception exception) when (exception is JsonException or KeyNotFoundException or InvalidOperationException) { return null; }
+    }
+
+    private static string? GpuFinding(JsonElement item, bool requireAbsence)
+    {
+        if (!item.TryGetProperty("gpuCost", out var cost)) return null;
+        if (cost.ValueKind == JsonValueKind.String && cost.GetString() == "noCharges") return "no charges returned";
+        if (requireAbsence || cost.ValueKind != JsonValueKind.Object) return null;
+        var amounts = new Dictionary<string, decimal>();
+        foreach (var entry in cost.EnumerateObject())
+        {
+            if (entry.Name.Length != 3 || !entry.Name.All(char.IsAsciiLetterUpper)
+                || entry.Value.ValueKind != JsonValueKind.Number || !entry.Value.TryGetDecimal(out var amount)
+                || !amounts.TryAdd(entry.Name, amount)) return null;
+        }
+        return amounts.Count == 0 ? null : string.Join(", ", amounts.Select(pair => FormattableString.Invariant($"{pair.Key} {pair.Value}")));
     }
 
     private bool SaveScore(string level, string scores)
